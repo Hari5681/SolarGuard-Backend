@@ -8,7 +8,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 DEFAULT_PANELS = (
     ('SG-P01', 'P01', 'SIM-LAYOUT-1', 'SIM-LOAD', 'SIM-NOT-CALIBRATED', None, None, None),
@@ -374,6 +374,21 @@ def _migrate_v4(conn):
     """)
 
 
+def _migrate_v5(conn):
+    """v5 Stage C: persistent policy benchmark experiment results."""
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS sim_benchmarks(
+        bench_id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        scenarios_json TEXT NOT NULL,
+        seeds_json TEXT NOT NULL,
+        policies_json TEXT NOT NULL,
+        report_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sim_benchmarks_ts ON sim_benchmarks(created_at DESC);
+    """)
+
+
 def apply_migrations(conn):
     """Apply pending schema migrations atomically and return final schema version."""
     configure_connection(conn)
@@ -411,6 +426,14 @@ def apply_migrations(conn):
             )
             conn.execute('PRAGMA user_version = 4')
             current = 4
+        if current < 5:
+            _migrate_v5(conn)
+            conn.execute(
+                'INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(?,?,?)',
+                (5, utc_now(), 'Stage C: sim_benchmarks persistence table'),
+            )
+            conn.execute('PRAGMA user_version = 5')
+            current = 5
     return current
 
 

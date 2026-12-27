@@ -245,8 +245,19 @@ class RobotModel:
         return {
             'state': self.state, 'target_panel': self.target_panel, 'position_valid': self.position_valid,
             'stop_active': self.stop_active, 'obstacle': self.obstacle, 'wrong_panel': self.wrong_panel,
+            'energy_per_mission_wh': self.energy_per_mission_wh,
             'missions_attempted': self.missions_attempted, 'missions_completed': self.missions_completed,
         }
+
+    @classmethod
+    def from_checkpoint(cls, d):
+        m = cls(d['stop_active'], d['obstacle'], d['wrong_panel'], d.get('energy_per_mission_wh', 3.2))
+        m.state = d.get('state', 'docked')
+        m.target_panel = d.get('target_panel')
+        m.position_valid = bool(d.get('position_valid', True))
+        m.missions_attempted = int(d.get('missions_attempted', 0))
+        m.missions_completed = int(d.get('missions_completed', 0))
+        return m
 
 
 class WarehouseModel:
@@ -275,6 +286,14 @@ class WarehouseModel:
             'charge_interlock_fault': self.charge_interlock_fault,
         }
 
+    @classmethod
+    def from_checkpoint(cls, d):
+        m = cls(d['fail_docking'], d['charge_interlock_fault'])
+        m.contact_confirmed = bool(d.get('contact_confirmed', True))
+        m.motion_disabled = bool(d.get('motion_disabled', True))
+        m.charge_allowed = bool(d.get('charge_allowed', False))
+        return m
+
 
 class NetworkModel:
     """Simulates packet loss, delay markers, duplicate delivery, and missing ACKs."""
@@ -297,3 +316,20 @@ class NetworkModel:
             self.duplicated_count += 1
             return ['deliver', 'duplicate']
         return ['deliver']
+
+    def checkpoint(self):
+        return {
+            'drop_rate': self.drop_rate,
+            'duplicate_rate': self.duplicate_rate,
+            'delay_ms': self.delay_ms,
+            'drop_ack': self.drop_ack,
+            'dropped_count': self.dropped_count,
+            'duplicated_count': self.duplicated_count,
+        }
+
+    @classmethod
+    def from_checkpoint(cls, d):
+        m = cls(d['drop_rate'], d['duplicate_rate'], d['delay_ms'], d['drop_ack'])
+        m.dropped_count = int(d.get('dropped_count', 0))
+        m.duplicated_count = int(d.get('duplicated_count', 0))
+        return m

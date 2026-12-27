@@ -236,6 +236,32 @@
         "responses": { "200": { "description": "Acknowledgement result" } }
       }
     },
+    "/api/v1/simulation/benchmarks": {
+      "get": {
+        "summary": "List persisted 4-policy synthetic benchmark runs",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Benchmark list" } }
+      },
+      "post": {
+        "summary": "Run paired 4-policy synthetic benchmark (admin/operator)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "201": { "description": "Benchmark report with aggregates and rows" } }
+      }
+    },
+    "/api/v1/simulation/benchmarks/{bench_id}": {
+      "get": {
+        "summary": "Get full JSON report for a benchmark run",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Benchmark JSON report" }, "404": { "description": "Not found" } }
+      }
+    },
+    "/api/v1/simulation/benchmarks/{bench_id}/export.csv": {
+      "get": {
+        "summary": "Export formula-safe CSV for a benchmark run",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "text/csv attachment" } }
+      }
+    },
     "/api/v1/simulation/scenarios": {
       "get": {
         "summary": "List deterministic simulation laboratory scenario manifests",

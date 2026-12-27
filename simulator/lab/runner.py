@@ -1,11 +1,18 @@
-"""Deterministic Simulation Laboratory Runner with checkpoints & hidden ground truth separation.
+"""Stage C closed-loop Simulation Laboratory Runner.
 
-Emits canonical SolarGuard v0.1 envelopes ONLY (data_origin='simulated').
-Stage C policy benchmarking plugs in via the CleaningPolicy interface below.
+Key guarantees:
+- Independent RNG streams (`rng_sensor`, `rng_network`) so policy actions never
+  alter environmental/sensor noise for paired benchmark comparisons.
+- Complete mission lifecycle: telemetry -> anomaly -> camera fixture -> policy ->
+  job.ack -> cleaning -> return -> docking -> post-clean recovery verification.
+- Strict hidden ground-truth isolation: policies receive `PolicyObservation` only;
+  public API projections omit `ground_truth_log` and checkpoint internals.
+- Exact deterministic checkpoint/restore including RNG states, mission, policy,
+  network counters, and event history.
 """
+import ast
 import random
 import uuid
-from typing import Protocol
 
 from simulator.lab.clock import VirtualClock
 from simulator.lab.models import (
@@ -19,35 +26,35 @@ from simulator.lab.models import (
     SensorModel,
     WarehouseModel,
 )
+from simulator.lab.policies import PolicyObservation, build_policy
 from simulator.lab.scenarios import get_scenario
 
 
-class CleaningPolicy(Protocol):
-    """Interface for Stage C cleaning-policy benchmarks (must NEVER read hidden ground truth)."""
-    name: str
-
-    def decide(self, step, observations, robot_state, battery_soc) -> str | None:
-        """Return target panel_id to request cleaning, or None."""
-
-
 class SimulationRunner:
-    """Runs one isolated, seeded virtual SolarGuard scenario with strict observation/truth separation."""
-    def __init__(self, scenario='healthy', seed=42, run_id=None, speed=1.0, step_seconds=10.0, overrides=None):
+    """Runs one isolated, seeded virtual SolarGuard scenario with optional closed-loop policy."""
+    def __init__(self, scenario='healthy', seed=42, run_id=None, speed=1.0, step_seconds=10.0,
+                 overrides=None, policy=None, policy_name='no_clean'):
         self.scenario_name = scenario
         self.seed = int(seed)
-        self.run_id = run_id or ('SIM-LAB-' + uuid.uuid4().hex[:12])
+        self._base_run_id = run_id or ('SIM-LAB-' + uuid.uuid4().hex[:12])
+        self._revision = 0
+        self.run_id = self._base_run_id
         self.manifest = get_scenario(scenario)
         if overrides:
             self.manifest.update(overrides)
         self.total_steps = int(self.manifest.get('total_steps', 12))
-        self.rng = random.Random(self.seed)
+        self.policy_name = policy.name if policy is not None else policy_name
+        self.policy = policy if policy is not None else build_policy(self.policy_name)
+
+        # Independent deterministic random streams for fair cross-policy comparison
+        self.rng_sensor = random.Random(self.seed + 1009)
+        self.rng_network = random.Random(self.seed + 2017)
         self.clock = VirtualClock(step_seconds=step_seconds, speed=speed)
         self.step_index = 0
         self.seq = 0
         self.state = 'created'
 
-        env_cfg = self.manifest.get('env', {})
-        self.env = EnvironmentModel(**env_cfg)
+        self.env = EnvironmentModel(**self.manifest.get('env', {}))
         p_cfg = self.manifest.get('panels', {})
         self.panels = {pid: PanelModel(pid, **p_cfg.get(pid, {})) for pid in PANEL_IDS}
         self.sensor = SensorModel(**self.manifest.get('sensor', {}))
@@ -57,9 +64,28 @@ class SimulationRunner:
         self.warehouse = WarehouseModel(**self.manifest.get('warehouse', {}))
         self.network = NetworkModel(**self.manifest.get('network', {}))
 
-        # Separate logs: observations are emitted to backend; ground_truth stays hidden from diagnostics
+        # Mission & policy tracking state (no hidden ground truth!)
+        self.mission = None
+        self.attempts_by_panel = {p: 0 for p in PANEL_IDS}
+        self.cooldown_until_by_panel = {p: -1 for p in PANEL_IDS}
+        self.escalated_panels = set()
+        self.metrics = {
+            'inspection_count': 0,
+            'cleaning_count': 0,
+            'mission_successes': 0,
+            'failed_docking': 0,
+            'maintenance_escalations': 0,
+            'abstentions': 0,
+            'blocked_safety': 0,
+            'false_dispatches': 0,
+            'decision_latencies': [],
+            'first_cleanable_step': None,
+            'first_clean_decision_step': None,
+        }
+
         self.emitted_events = []
         self.ground_truth_log = []
+        self.decision_log = []  # (step, panel_id, action, reason) for post-hoc evaluator
 
     def _envelope(self, kind, node_id, panel_id=None, **payload):
         self.seq += 1
@@ -83,8 +109,112 @@ class SimulationRunner:
         env.update(payload)
         return env
 
+    def _deliver(self, ev, sink):
+        delivered = []
+        actions = self.network.transmit(self.rng_network, ev['message_type'])
+        for _ in actions:
+            delivered.append(ev)
+            self.emitted_events.append(ev)
+            if sink is not None:
+                sink(ev)
+        return delivered
+
+    def _advance_mission(self, latest_obs, step_truth, sink):
+        """Advance active mission through ACK -> cleaning -> returning -> docked -> verifying."""
+        m = self.mission
+        if not m:
+            return []
+        out = []
+        stage = m['stage']
+        pid = m['panel_id']
+        job_id = m['job_id']
+
+        if stage == 'requested':
+            # Safety gate: hardware stop, obstacle, battery reserve, charge interlock
+            if not self.robot.can_move(self.battery) or self.warehouse.charge_allowed:
+                self.metrics['blocked_safety'] += 1
+                out.extend(self._deliver(self._envelope(
+                    'job.ack', 'SG-ROBOT', pid, job_id=job_id, status='rejected', interlock_status='BLOCKED'
+                ), sink))
+                self.mission = None
+                self.robot.state = 'docked'
+                return out
+            ack = self._envelope('job.ack', 'SG-ROBOT', pid, job_id=job_id, status='accepted', interlock_status='SIM_CLEAR')
+            sent = self._deliver(ack, sink)
+            if not sent:
+                # Dropped ACK -> safely escalate without moving!
+                self.metrics['maintenance_escalations'] += 1
+                self.escalated_panels.add(pid)
+                self.mission = None
+                self.robot.state = 'docked'
+                return out
+            out.extend(sent)
+            m['stage'] = 'cleaning'
+            self.robot.state = 'cleaning'
+            self.robot.target_panel = pid
+            self.robot.missions_attempted += 1
+            self.warehouse.contact_confirmed = False
+            self.warehouse.motion_disabled = False
+
+        elif stage == 'cleaning':
+            # Record post-hoc ground-truth check on whether dispatched cleaning targeted a cleanable fault
+            if not step_truth['panels'][pid]['cleanable']:
+                self.metrics['false_dispatches'] += 1
+            self.metrics['cleaning_count'] += 1
+            self.attempts_by_panel[pid] += 1
+            self.battery.consume_wh(self.robot.energy_per_mission_wh * 0.6)
+            m['before_ratio'] = latest_obs[pid].get('relative_performance')
+            # Apply physical cleaning (only reduces removable soiling; non-cleanable faults persist!)
+            target_model = self.panels[pid]
+            if self.robot.wrong_panel:
+                other = 'SG-P01' if pid != 'SG-P01' else 'SG-P02'
+                target_model = self.panels[other]
+            target_model.apply_cleaning(effectiveness=0.90)
+            m['stage'] = 'returning'
+            self.robot.state = 'returning'
+
+        elif stage == 'returning':
+            self.battery.consume_wh(self.robot.energy_per_mission_wh * 0.4)
+            docked_ok = self.warehouse.dock_robot()
+            self.robot.state = 'docked'
+            self.robot.target_panel = None
+            if not docked_ok:
+                self.metrics['failed_docking'] += 1
+                self.metrics['maintenance_escalations'] += 1
+                self.escalated_panels.add(pid)
+                out.extend(self._deliver(self._envelope(
+                    'job.result', 'SG-ROBOT', pid, job_id=job_id,
+                    status='failed', cleaning_outcome='completed', dock_outcome='failed'
+                ), sink))
+                self.mission = None
+                return out
+            out.extend(self._deliver(self._envelope(
+                'job.result', 'SG-ROBOT', pid, job_id=job_id,
+                status='completed', cleaning_outcome='completed', dock_outcome='confirmed'
+            ), sink))
+            m['stage'] = 'verifying'
+
+        elif stage == 'verifying':
+            after_ratio = latest_obs[pid].get('relative_performance')
+            before_ratio = m.get('before_ratio')
+            recovered = (
+                before_ratio is not None and after_ratio is not None
+                and (after_ratio - before_ratio) >= 0.15
+                and after_ratio >= 0.85
+            )
+            if recovered:
+                self.metrics['mission_successes'] += 1
+                self.robot.missions_completed += 1
+                self.cooldown_until_by_panel[pid] = self.step_index + 4
+            else:
+                self.metrics['maintenance_escalations'] += 1
+                self.escalated_panels.add(pid)
+            self.mission = None
+
+        return out
+
     def step(self, sink=None):
-        """Advance one virtual tick; emits ONLY observations (no hidden labels) to `sink`."""
+        """Advance one virtual tick through telemetry -> mission/policy -> observation emission."""
         if self.clock.paused:
             self.state = 'paused'
             return []
@@ -96,13 +226,17 @@ class SimulationRunner:
         env_sample = self.env.sample(self.step_index, self.total_steps)
         light = env_sample['light']
         temp_c = env_sample['temp_c']
-        step_events = []
+        delivered = []
+        latest_obs = {}
         step_truth = {'step': self.step_index, 'virtual_time_utc': self.clock.now_iso(), 'env': env_sample, 'panels': {}}
 
         for pid in PANEL_IDS:
             phys = self.panels[pid].step(light, self.clock.step_seconds)
-            step_truth['panels'][pid] = self.panels[pid].hidden_ground_truth()
-            obs = self.sensor.measure(self.rng, pid, phys, self.step_index, temp_c)
+            truth = self.panels[pid].hidden_ground_truth()
+            step_truth['panels'][pid] = truth
+            if truth['cleanable'] and self.metrics['first_cleanable_step'] is None:
+                self.metrics['first_cleanable_step'] = self.step_index
+            obs = self.sensor.measure(self.rng_sensor, pid, phys, self.step_index, temp_c)
             ev = self._envelope(
                 'panel.telemetry', 'SG-PANEL', pid,
                 quality=obs['quality'],
@@ -120,36 +254,84 @@ class SimulationRunner:
                 load_id='SIM-LOAD',
                 shadow_state='clear' if not env_sample['cloud_active'] else 'cloud',
             )
-            step_events.append(ev)
+            latest_obs[pid] = ev
+            delivered.extend(self._deliver(ev, sink))
 
-        # Robot & dock status envelopes
-        step_events.append(self._envelope(
+        # Common-cause check computed strictly from public telemetry observations
+        valid_ratios = [
+            latest_obs[p]['relative_performance']
+            for p in PANEL_IDS
+            if latest_obs[p]['quality'] == 'valid' and latest_obs[p]['relative_performance'] is not None
+        ]
+        common_cause = (len(valid_ratios) == len(PANEL_IDS) and all(r < 0.80 for r in valid_ratios))
+
+        # Advance active mission if any; otherwise ask policy using restricted PolicyObservation
+        if self.mission is not None:
+            delivered.extend(self._advance_mission(latest_obs, step_truth, sink))
+        else:
+            cam_events = []
+
+            def _camera_fn(pid):
+                cam = self.camera.observe(pid, step_truth['panels'][pid], self.seq + 1, self.run_id)
+                cam_ev = self._envelope(
+                    'vision.inspect.result', 'SG-VISION', pid,
+                    quality=cam['quality'],
+                    reason_codes=cam['reason_codes'],
+                    event_id=f'{self.run_id}-EVT-{self.step_index}-{pid}',
+                    roi_id=cam['roi_id'],
+                    identity_confirmed=cam['identity_confirmed'],
+                    evidence_id=cam['evidence_id'],
+                    model_version=cam['model_version'],
+                    score=cam['score'],
+                    **{'class': cam['class']},
+                )
+                cam_events.append(cam_ev)
+                return cam_ev
+
+            pol_obs = PolicyObservation(
+                step=self.step_index,
+                telemetry=latest_obs,
+                common_cause_drop=common_cause,
+                battery_soc=self.battery.soc,
+                robot_docked=(self.robot.state == 'docked' and self.warehouse.contact_confirmed),
+                mission_active=False,
+                camera_fn=_camera_fn,
+                attempts_by_panel=dict(self.attempts_by_panel),
+                cooldown_until_by_panel=dict(self.cooldown_until_by_panel),
+                escalated_panels=tuple(sorted(self.escalated_panels)),
+            )
+            dec = self.policy.decide(pol_obs)
+            for cev in cam_events:
+                delivered.extend(self._deliver(cev, sink))
+            self.metrics['inspection_count'] += int(dec.get('inspections', 0))
+            if dec.get('abstained'):
+                self.metrics['abstentions'] += 1
+            target = dec.get('target_panel')
+            self.decision_log.append({'step': self.step_index, 'target_panel': target, 'reason': dec.get('reason')})
+            if target in PANEL_IDS:
+                if self.metrics['first_clean_decision_step'] is None:
+                    self.metrics['first_clean_decision_step'] = self.step_index
+                    if self.metrics['first_cleanable_step'] is not None:
+                        self.metrics['decision_latencies'].append(self.step_index - self.metrics['first_cleanable_step'])
+                job_id = f'{self.run_id}-JOB-{self.step_index}'
+                fid = f'{self.run_id}-FAULT-{self.step_index}-{target}'
+                delivered.extend(self._deliver(self._envelope(
+                    'panel.anomaly', 'SG-PANEL', target,
+                    fault_id=fid, event_id=fid, fault_code='PERFORMANCE_ANOMALY', severity='warning'
+                ), sink))
+                self.mission = {'job_id': job_id, 'panel_id': target, 'stage': 'requested', 'before_ratio': None}
+
+        delivered.extend(self._deliver(self._envelope(
             'robot.status', 'SG-ROBOT',
-            state=self.robot.state,
-            target_panel=self.robot.target_panel,
-            position_valid=self.robot.position_valid,
-            battery_soc=self.battery.soc,
-            obstacle=self.robot.obstacle,
-            stop_active=self.robot.stop_active,
-            safety_state='SIMULATION_ONLY',
-        ))
-        step_events.append(self._envelope(
+            state=self.robot.state, target_panel=self.robot.target_panel,
+            position_valid=self.robot.position_valid, battery_soc=self.battery.soc,
+            obstacle=self.robot.obstacle, stop_active=self.robot.stop_active, safety_state='SIMULATION_ONLY',
+        ), sink))
+        delivered.extend(self._deliver(self._envelope(
             'dock.status', 'SG-DOCK',
-            contact_confirmed=self.warehouse.contact_confirmed,
-            motion_disabled=self.warehouse.motion_disabled,
-            charge_allowed=self.warehouse.charge_allowed,
-            charger_status='SIMULATED_DISABLED',
-        ))
-
-        # Apply network model (drops & duplicates) before delivering observations
-        delivered = []
-        for ev in step_events:
-            actions = self.network.transmit(self.rng, ev['message_type'])
-            for _ in actions:
-                delivered.append(ev)
-                self.emitted_events.append(ev)
-                if sink is not None:
-                    sink(ev)
+            contact_confirmed=self.warehouse.contact_confirmed, motion_disabled=self.warehouse.motion_disabled,
+            charge_allowed=self.warehouse.charge_allowed, charger_status='SIMULATED_DISABLED',
+        ), sink))
 
         self.ground_truth_log.append(step_truth)
         self.step_index += 1
@@ -159,7 +341,6 @@ class SimulationRunner:
         return delivered
 
     def run_all(self, sink=None):
-        """Execute remaining ticks to completion and return machine-readable summary."""
         while self.step_index < self.total_steps and not self.clock.paused:
             self.step(sink=sink)
         return self.result_summary()
@@ -174,7 +355,11 @@ class SimulationRunner:
             self.state = 'running'
 
     def reset(self):
-        self.rng = random.Random(self.seed)
+        """Reset into a NEW run revision so previous event identities are never reused."""
+        self._revision += 1
+        self.run_id = f'{self._base_run_id}-r{self._revision}'
+        self.rng_sensor = random.Random(self.seed + 1009)
+        self.rng_network = random.Random(self.seed + 2017)
         self.clock.reset()
         self.step_index = 0
         self.seq = 0
@@ -185,14 +370,33 @@ class SimulationRunner:
         self.robot = RobotModel(**self.manifest.get('robot', {}))
         self.warehouse = WarehouseModel(**self.manifest.get('warehouse', {}))
         self.network = NetworkModel(**self.manifest.get('network', {}))
+        self.policy = build_policy(self.policy_name)
+        self.mission = None
+        self.attempts_by_panel = {p: 0 for p in PANEL_IDS}
+        self.cooldown_until_by_panel = {p: -1 for p in PANEL_IDS}
+        self.escalated_panels = set()
+        self.metrics = {
+            'inspection_count': 0, 'cleaning_count': 0, 'mission_successes': 0,
+            'failed_docking': 0, 'maintenance_escalations': 0, 'abstentions': 0,
+            'blocked_safety': 0, 'false_dispatches': 0, 'decision_latencies': [],
+            'first_cleanable_step': None, 'first_clean_decision_step': None,
+        }
         self.emitted_events = []
         self.ground_truth_log = []
+        self.decision_log = []
+
+    def total_generated_wh(self):
+        return round(sum(p.energy_wh for p in self.panels.values()), 6)
 
     def checkpoint(self):
         return {
             'run_id': self.run_id,
+            'base_run_id': self._base_run_id,
+            'revision': self._revision,
             'scenario': self.scenario_name,
             'seed': self.seed,
+            'policy_name': self.policy_name,
+            'policy_state': self.policy.checkpoint(),
             'step_index': self.step_index,
             'total_steps': self.total_steps,
             'seq': self.seq,
@@ -203,7 +407,17 @@ class SimulationRunner:
             'battery': self.battery.checkpoint(),
             'robot': self.robot.checkpoint(),
             'warehouse': self.warehouse.checkpoint(),
-            'rng_state': repr(self.rng.getstate()),
+            'network': self.network.checkpoint(),
+            'mission': dict(self.mission) if self.mission else None,
+            'attempts_by_panel': dict(self.attempts_by_panel),
+            'cooldown_until_by_panel': dict(self.cooldown_until_by_panel),
+            'escalated_panels': sorted(self.escalated_panels),
+            'metrics': dict(self.metrics),
+            'emitted_events': list(self.emitted_events),
+            'decision_log': list(self.decision_log),
+            'ground_truth_log': list(self.ground_truth_log),
+            'rng_sensor_state': repr(self.rng_sensor.getstate()),
+            'rng_network_state': repr(self.rng_network.getstate()),
         }
 
     @classmethod
@@ -213,7 +427,10 @@ class SimulationRunner:
             seed=data['seed'],
             run_id=data['run_id'],
             overrides=data.get('manifest'),
+            policy_name=data.get('policy_name', 'no_clean'),
         )
+        runner._base_run_id = data.get('base_run_id', data['run_id'])
+        runner._revision = int(data.get('revision', 0))
         runner.step_index = int(data['step_index'])
         runner.total_steps = int(data['total_steps'])
         runner.seq = int(data['seq'])
@@ -223,23 +440,53 @@ class SimulationRunner:
         b = data['battery']
         runner.battery = BatteryModel(b['soc'], b['capacity_wh'], b['reserve_min_soc'])
         runner.battery.consumed_wh = float(b['consumed_wh'])
+        runner.robot = RobotModel.from_checkpoint(data['robot'])
+        runner.warehouse = WarehouseModel.from_checkpoint(data['warehouse'])
+        runner.network = NetworkModel.from_checkpoint(data['network'])
+        runner.policy.restore(data.get('policy_state', {}))
+        runner.mission = dict(data['mission']) if data.get('mission') else None
+        runner.attempts_by_panel = dict(data.get('attempts_by_panel', {p: 0 for p in PANEL_IDS}))
+        runner.cooldown_until_by_panel = dict(data.get('cooldown_until_by_panel', {p: -1 for p in PANEL_IDS}))
+        runner.escalated_panels = set(data.get('escalated_panels', []))
+        runner.metrics = dict(data.get('metrics', runner.metrics))
+        runner.emitted_events = list(data.get('emitted_events', []))
+        runner.decision_log = list(data.get('decision_log', []))
+        runner.ground_truth_log = list(data.get('ground_truth_log', []))
+        if 'rng_sensor_state' in data:
+            runner.rng_sensor.setstate(ast.literal_eval(data['rng_sensor_state']))
+        if 'rng_network_state' in data:
+            runner.rng_network.setstate(ast.literal_eval(data['rng_network_state']))
         return runner
 
     def result_summary(self):
+        lat = self.metrics['decision_latencies']
+        had_cleanable = self.metrics['first_cleanable_step'] is not None
+        missed = int(had_cleanable and self.metrics['cleaning_count'] == 0)
         return {
             'run_id': self.run_id,
             'scenario': self.scenario_name,
+            'policy': self.policy_name,
             'seed': self.seed,
             'state': self.state,
             'step_index': self.step_index,
             'total_steps': self.total_steps,
             'virtual_time_utc': self.clock.now_iso(),
             'events_emitted': len(self.emitted_events),
+            'total_generated_wh': self.total_generated_wh(),
+            'robot_energy_wh': round(self.battery.consumed_wh, 4),
+            'battery_soc': self.battery.soc,
             'network_dropped': self.network.dropped_count,
             'network_duplicated': self.network.duplicated_count,
-            'battery_soc': self.battery.soc,
-            'battery_consumed_wh': round(self.battery.consumed_wh, 4),
-            'expected_outcome': self.manifest.get('expected_outcome'),
+            'inspection_count': self.metrics['inspection_count'],
+            'cleaning_count': self.metrics['cleaning_count'],
+            'false_dispatches': self.metrics['false_dispatches'],
+            'missed_cleanable_events': missed,
+            'abstentions': self.metrics['abstentions'],
+            'blocked_safety': self.metrics['blocked_safety'],
+            'mission_successes': self.metrics['mission_successes'],
+            'failed_docking': self.metrics['failed_docking'],
+            'maintenance_escalations': self.metrics['maintenance_escalations'],
+            'avg_decision_latency_ticks': round(sum(lat) / len(lat), 2) if lat else None,
             'data_origin': 'simulated',
             'note': 'Synthetic uncalibrated experiment output; NOT physical hardware measurement.',
         }

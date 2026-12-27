@@ -170,6 +170,35 @@ SCENARIO_MANIFESTS = {
         'network': {},
         'expected_outcome': 'checkpoint_resumed',
     },
+    'long_gradual_dust': {
+        'description': 'Extended 48-step gradual soiling on SG-P02 with light diurnal variation.',
+        'total_steps': 48,
+        'env': {'base_light': 0.88},
+        'panels': {'SG-P02': {'initial_soiling': 0.05, 'soiling_rate': 0.02}},
+        'sensor': {'noise_std': 0.01},
+        'camera': {},
+        'robot': {},
+        'battery': {'soc': 90.0},
+        'warehouse': {},
+        'network': {},
+        'expected_outcome': 'long_soiling_benchmark',
+    },
+    'long_mixed_soiling_and_shade': {
+        'description': 'Extended 48-step mixed scenario: SG-P02 dusty, SG-P03 shaded, SG-P01 healthy.',
+        'total_steps': 48,
+        'env': {'base_light': 0.88},
+        'panels': {
+            'SG-P02': {'initial_soiling': 0.08, 'soiling_rate': 0.022},
+            'SG-P03': {'shade_factor': 0.45},
+        },
+        'sensor': {'noise_std': 0.01},
+        'camera': {},
+        'robot': {},
+        'battery': {'soc': 90.0},
+        'warehouse': {},
+        'network': {},
+        'expected_outcome': 'mixed_soiling_shade_benchmark',
+    },
 }
 
 

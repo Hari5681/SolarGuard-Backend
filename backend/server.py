@@ -18,6 +18,7 @@ from backend.database import SCHEMA_VERSION
 from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
 from backend.security import RateLimiter, has_permission, validate_image_upload
+from simulator.lab.benchmark import benchmark_to_csv, run_benchmark
 from simulator.lab.runner import SimulationRunner
 from simulator.lab.scenarios import list_scenarios
 
@@ -198,11 +199,40 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, {'runs': store.list_sim_lab_runs()})
 
+            if path == '/api/v1/simulation/benchmarks':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'benchmarks': store.list_benchmarks()})
+
+            if path.startswith('/api/v1/simulation/benchmarks/') and path.endswith('/export.csv'):
+                if not self.auth_user('report:export'):
+                    return
+                bid = path[len('/api/v1/simulation/benchmarks/'):-len('/export.csv')].strip('/')
+                rec = store.get_benchmark(bid)
+                if not rec:
+                    return self.send(404, {'error': 'Benchmark not found'})
+                return self.send(
+                    200,
+                    benchmark_to_csv(rec),
+                    'text/csv',
+                    extra_headers={'Content-Disposition': f'attachment; filename="{bid}.csv"'},
+                )
+
+            if path.startswith('/api/v1/simulation/benchmarks/'):
+                if not self.auth_user('read'):
+                    return
+                bid = path[len('/api/v1/simulation/benchmarks/'):].strip('/')
+                rec = store.get_benchmark(bid)
+                if not rec:
+                    return self.send(404, {'error': 'Benchmark not found'})
+                return self.send(200, rec)
+
             if path.startswith('/api/v1/simulation/runs/'):
                 if not self.auth_user('read'):
                     return
                 run_id = path[len('/api/v1/simulation/runs/'):].strip('/')
-                rec = store.get_sim_lab_run(run_id, include_ground_truth=False)
+                # Never expose hidden ground truth or private checkpoint state on live run API
+                rec = store.get_sim_lab_run(run_id, include_ground_truth=False, include_checkpoint=False)
                 if not rec:
                     return self.send(404, {'error': 'Simulation run not found'})
                 return self.send(200, rec)
@@ -354,6 +384,24 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 store.log_security('command.actuation', 'denied', actor=user['user_id'], resource='/api/v1/command', detail='HARDWARE_ACTUATION_DISABLED')
                 return self.send(403, {'accepted': False, 'reason': 'HARDWARE_ACTUATION_DISABLED'})
 
+            if path == '/api/v1/simulation/benchmarks':
+                user = self.auth_user('simulation:manage')
+                if not user:
+                    return
+                try:
+                    body = self.receive()
+                    report = run_benchmark(
+                        scenarios=body.get('scenarios'),
+                        seeds=tuple(body.get('seeds', [11, 22, 33])),
+                        policies=body.get('policies'),
+                        step_seconds=float(body.get('step_seconds', 10.0)),
+                    )
+                    saved = store.save_benchmark(report)
+                    store.log_security('sim.benchmark.create', 'allowed', actor=user['user_id'], resource=saved['bench_id'])
+                    return self.send(201, saved)
+                except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
+                    return self.send(422, {'error': str(exc)})
+
             # Simulation lab management endpoints (completely separate from physical device controls)
             if path == '/api/v1/simulation/runs' or (path.startswith('/api/v1/simulation/runs/') and path.endswith('/control')):
                 user = self.auth_user('simulation:manage')
@@ -366,8 +414,11 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                         seed = int(body.get('seed', 42))
                         speed = float(body.get('speed', 1.0))
                         auto_run = bool(body.get('auto_run', True))
-                        runner = SimulationRunner(scenario=scenario_name, seed=seed, speed=speed)
-                        result = runner.run_all() if auto_run else runner.result_summary()
+                        policy_name = body.get('policy', 'no_clean')
+                        ingest_events = bool(body.get('ingest_events', False))
+                        runner = SimulationRunner(scenario=scenario_name, seed=seed, speed=speed, policy_name=policy_name)
+                        sink = store.ingest_simulated_virtual if ingest_events else None
+                        result = runner.run_all(sink=sink) if auto_run else runner.result_summary()
                         store.save_sim_lab_run(
                             run_id=runner.run_id,
                             scenario=runner.scenario_name,
@@ -376,17 +427,17 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                             virtual_time_utc=runner.clock.now_iso(),
                             step_index=runner.step_index,
                             total_steps=runner.total_steps,
-                            config={'speed': speed, 'auto_run': auto_run, 'manifest': runner.manifest},
+                            config={'speed': speed, 'auto_run': auto_run, 'policy': policy_name, 'manifest': runner.manifest},
                             checkpoint=runner.checkpoint(),
                             result=result,
                             ground_truth=runner.ground_truth_log,
                         )
-                        store.log_security('sim.run.create', 'allowed', actor=user['user_id'], resource=runner.run_id, detail=f'scenario={scenario_name} seed={seed}')
+                        store.log_security('sim.run.create', 'allowed', actor=user['user_id'], resource=runner.run_id, detail=f'scenario={scenario_name} seed={seed} policy={policy_name}')
                         return self.send(201, result)
                     # Control endpoint: /api/v1/simulation/runs/<run_id>/control
                     run_id = path[len('/api/v1/simulation/runs/'):-len('/control')].strip('/')
                     action = body.get('action')
-                    rec = store.get_sim_lab_run(run_id, include_ground_truth=True)
+                    rec = store.get_sim_lab_run(run_id, include_ground_truth=True, include_checkpoint=True)
                     if not rec or not rec.get('checkpoint'):
                         return self.send(404, {'error': 'Simulation run not found'})
                     runner = SimulationRunner.from_checkpoint(rec['checkpoint'])

@@ -242,7 +242,14 @@ class Store:
             return [dict(r) for r in self.connection.execute('SELECT * FROM panels ORDER BY panel_id').fetchall()]
 
     # ── Event Ingestion ───────────────────────────────────────────────────────
-    def ingest(self, e, auth_context=None):
+    def ingest_simulated_virtual(self, e):
+        """Authorized simulation-only virtual-clock ingestion (NEVER relaxes real device validation)."""
+        validate(e)
+        if e['data_origin'] != 'simulated' or not e.get('sim_run_id'):
+            raise InvalidEvent('Virtual-clock ingestion restricted strictly to simulated runs')
+        return self.ingest(e, auth_context={'node_id': None, 'data_origin': 'simulated'}, _allow_virtual_clock=True)
+
+    def ingest(self, e, auth_context=None, _allow_virtual_clock=False):
         validate(e)
         if auth_context:
             bound_node = auth_context.get('node_id')
@@ -263,7 +270,7 @@ class Store:
                 or e['data_origin'] == 'device'
             )
             if enforce_seq:
-                if sim_run_id and e['data_origin'] == 'simulated' and not clock_fresh(e):
+                if (not _allow_virtual_clock) and sim_run_id and e['data_origin'] == 'simulated' and not clock_fresh(e):
                     raise InvalidEvent('Stale or unsynced fixture event')
                 if e['data_origin'] == 'device' and e['time_quality'] == 'synced' and not clock_fresh(e, max_age_s=60, max_skew_s=10):
                     raise InvalidEvent('Stale or out-of-window device event')
@@ -641,19 +648,63 @@ class Store:
             out.append(d)
         return out
 
-    def get_sim_lab_run(self, run_id, include_ground_truth=False):
+    def get_sim_lab_run(self, run_id, include_ground_truth=False, include_checkpoint=False):
         with self.lock:
             row = self.connection.execute('SELECT * FROM sim_lab_runs WHERE run_id=?', (run_id,)).fetchone()
         if not row:
             return None
         d = dict(row)
         d['config'] = json.loads(d.pop('config_json'))
-        d['checkpoint'] = json.loads(d.pop('checkpoint_json') or 'null')
+        ckpt = json.loads(d.pop('checkpoint_json') or 'null')
         d['result'] = json.loads(d.pop('result_json') or 'null')
         gt = json.loads(d.pop('ground_truth_json') or 'null')
+        if include_checkpoint:
+            d['checkpoint'] = ckpt
         if include_ground_truth:
             d['ground_truth'] = gt
         return d
+
+    def save_benchmark(self, report):
+        bench_id = 'BENCH-' + uuid.uuid4().hex[:12]
+        stamp = utc()
+        with self.lock, self.connection:
+            self.connection.execute(
+                'INSERT INTO sim_benchmarks(bench_id,created_at,scenarios_json,seeds_json,policies_json,report_json) '
+                'VALUES(?,?,?,?,?,?)',
+                (
+                    bench_id, stamp,
+                    json.dumps(report['assumptions']['scenarios']),
+                    json.dumps(report['assumptions']['seeds']),
+                    json.dumps(report['assumptions']['policies']),
+                    json.dumps(report),
+                ),
+            )
+        return {'bench_id': bench_id, 'created_at': stamp, **report}
+
+    def list_benchmarks(self, limit=25):
+        limit = max(1, min(100, int(limit)))
+        with self.lock:
+            rows = self.connection.execute(
+                'SELECT bench_id,created_at,scenarios_json,seeds_json,policies_json FROM sim_benchmarks ORDER BY created_at DESC LIMIT ?',
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                'bench_id': r['bench_id'],
+                'created_at': r['created_at'],
+                'scenarios': json.loads(r['scenarios_json']),
+                'seeds': json.loads(r['seeds_json']),
+                'policies': json.loads(r['policies_json']),
+            }
+            for r in rows
+        ]
+
+    def get_benchmark(self, bench_id):
+        with self.lock:
+            row = self.connection.execute('SELECT * FROM sim_benchmarks WHERE bench_id=?', (bench_id,)).fetchone()
+        if not row:
+            return None
+        return {'bench_id': row['bench_id'], 'created_at': row['created_at'], **json.loads(row['report_json'])}
 
     def _latest_panels_by_origin(self, origin=None):
         """Query the latest panel.telemetry per panel directly via SQL (no 600-row truncation)."""
