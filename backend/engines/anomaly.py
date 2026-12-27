@@ -2,15 +2,18 @@
 import statistics
 from backend.engines.quality import PANELS, is_finite_number
 
-DETECTOR_VERSION = 'rules-v1.1'
+DETECTOR_VERSION = 'rules-v1.2'
 LOW_PERF_THRESHOLD = 0.80
+RECOVERY_PERF_THRESHOLD = 0.88
 MIN_LIGHT_THRESHOLD = 0.25
 PERSISTENCE_SAMPLES = 3
 
 
 def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light=MIN_LIGHT_THRESHOLD,
-                           persistence=PERSISTENCE_SAMPLES):
-    """Evaluate recent telemetry samples using STRICTLY contiguous valid readings (E0.3).
+                           persistence=PERSISTENCE_SAMPLES, recovery_ratio=RECOVERY_PERF_THRESHOLD,
+                           prev_status=None):
+    """Evaluate recent telemetry samples using STRICTLY contiguous valid readings (E0.3)
+    plus configurable hysteresis (enter below `low_perf_ratio`, exit above `recovery_ratio`).
 
     Any missing, invalid, or low-light sample resets the contiguous run so stale
     measurements can never be stitched across gaps.
@@ -75,16 +78,22 @@ def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light
 
     med_ratio = statistics.median(ratios)
     persistent_low = all(r < low_perf_ratio for r in ratios)
-    if persistent_low:
+    in_hysteresis_band = (
+        prev_status == 'persistent_anomaly'
+        and med_ratio < max(low_perf_ratio, recovery_ratio)
+    )
+    if persistent_low or in_hysteresis_band:
         severity = 'warning' if med_ratio >= 0.50 else 'critical'
+        codes = ['PERSISTENT_LOW_RELATIVE_PERFORMANCE'] if persistent_low else ['HYSTERESIS_HOLD_BELOW_RECOVERY']
         return {
             'detector_version': DETECTOR_VERSION,
             'status': 'persistent_anomaly',
             'anomaly_detected': True,
             'severity': severity,
-            'reason_codes': ['PERSISTENT_LOW_RELATIVE_PERFORMANCE'],
+            'reason_codes': codes,
             'sample_count': len(tail),
             'median_relative_performance': round(med_ratio, 4),
+            'hysteresis_active': bool(in_hysteresis_band and not persistent_low),
         }
     return {
         'detector_version': DETECTOR_VERSION,
@@ -94,6 +103,7 @@ def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light
         'reason_codes': [],
         'sample_count': len(tail),
         'median_relative_performance': round(med_ratio, 4),
+        'hysteresis_active': False,
     }
 
 

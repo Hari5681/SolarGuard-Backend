@@ -12,7 +12,21 @@ import datetime as dt
 import json
 import uuid
 
-FUSION_VERSION = 'fusion-rules-v1.2'
+FUSION_VERSION = 'fusion-rules-v1.3'
+
+RECOMMENDATION_LABELS = {
+    'monitor': 'Continue monitoring',
+    'investigate_irradiance': 'Continue monitoring',
+    'sensor_investigation': 'Request inspection',
+    'unknown_no_dispatch': 'Request inspection',
+    'reinspection_required': 'Request inspection',
+    'cleaning_candidate': 'Recommend cleaning',
+    'investigate_shading': 'Investigate shading',
+    'manual_electrical_inspection': 'Investigate electrical faults',
+    'manual_inspection': 'Request manual maintenance',
+    'manual_damage_inspection': 'Request manual maintenance',
+    'immediate_alarm_inhibit': 'Raise a critical safety alert',
+}
 
 
 def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='valid',
@@ -91,6 +105,7 @@ def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='
         'uncertainty': uncertainty,
         'severity': severity,
         'recommended_action': action,
+        'recommendation_label': RECOMMENDATION_LABELS.get(action, 'Request inspection'),
         'reason': reason,
         'evidence_refs': evidence_refs,
         'data_origin': data_origin,

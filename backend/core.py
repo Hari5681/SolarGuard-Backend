@@ -11,6 +11,7 @@ from backend.database import SCHEMA_VERSION, apply_migrations, utc_now
 from backend.engines.anomaly import detect_common_cause, evaluate_panel_samples
 from backend.engines.energy import summarize_energy
 from backend.engines.fusion import fuse_evidence, record_decision
+from backend.engines.predictive import analyze_predictive
 from backend.engines.quality import (
     NODES,
     PANELS,
@@ -653,6 +654,10 @@ class Store:
     def energy_summary(self, origin='device', bucket='daily', limit=2000, sim_run_id=None):
         with self.lock:
             return summarize_energy(self.connection, origin=origin, bucket=bucket, limit=limit, sim_run_id=sim_run_id)
+
+    def predictive_summary(self, origin='device', sim_run_id=None, limit=600):
+        with self.lock:
+            return analyze_predictive(self.connection, origin=origin, sim_run_id=sim_run_id, limit=limit)
 
     def models(self):
         with self.lock:

@@ -19,6 +19,7 @@ from ai.capture import get_roi_config
 from ai.datasets import validate_manifest
 from ai.evaluation import evaluate_predictions
 from ai.inference import predict_panel_image, recommend_candidates
+from ai.mobilenet_pipeline import evaluate_mobilenet_readiness, get_pipeline_status
 from ai.quality import DecoderUnavailableError
 from backend.core import InvalidEvent, Store
 from backend.database import SCHEMA_VERSION
@@ -365,6 +366,20 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if not self.auth_user('read'):
                     return
                 return self.send(200, recommend_candidates())
+
+            if path == '/api/v1/ai/pipeline-status':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {
+                    'pipeline': get_pipeline_status(),
+                    'mobilenet_v3_small': evaluate_mobilenet_readiness(),
+                })
+
+            if path == '/api/v1/analytics/predictive':
+                if not self.auth_user('read'):
+                    return
+                run_id = q.get('run_id', [None])[0]
+                return self.send(200, store.predictive_summary(origin=origin or 'device', sim_run_id=run_id))
 
             if path == '/api/v1/auth/me':
                 user = self.auth_user('read')

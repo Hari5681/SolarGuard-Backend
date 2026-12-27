@@ -8,7 +8,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 DEFAULT_PANELS = (
     ('SG-P01', 'P01', 'SIM-LAYOUT-1', 'SIM-LOAD', 'SIM-NOT-CALIBRATED', None, None, None),
@@ -389,6 +389,14 @@ def _migrate_v5(conn):
     """)
 
 
+def _migrate_v6(conn):
+    """v6: composite index for fast per-panel history and predictive queries."""
+    conn.execute(
+        'CREATE INDEX IF NOT EXISTS idx_events_origin_type_panel_id '
+        'ON events(origin, message_type, panel_id, id DESC)'
+    )
+
+
 def apply_migrations(conn):
     """Apply pending schema migrations atomically and return final schema version."""
     configure_connection(conn)
@@ -434,6 +442,14 @@ def apply_migrations(conn):
             )
             conn.execute('PRAGMA user_version = 5')
             current = 5
+        if current < 6:
+            _migrate_v6(conn)
+            conn.execute(
+                'INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(?,?,?)',
+                (6, utc_now(), 'v0.4: composite per-panel telemetry index for fast predictive/history reads'),
+            )
+            conn.execute('PRAGMA user_version = 6')
+            current = 6
     return current
 
 
