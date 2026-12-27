@@ -171,6 +171,16 @@
         "responses": { "200": { "description": "Fusion diagnostics, common-cause check, and persisted decision" } }
       }
     },
+    "/api/v1/evidence/review": {
+      "post": {
+        "summary": "Explicitly record a human inspection label on a stored evidence item",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Updated evidence record with reviewed_by and reviewed_at" },
+          "422": { "description": "Invalid class, quality, or missing evidence_id" }
+        }
+      }
+    },
     "/api/v1/evidence/upload": {
       "post": {
         "summary": "Validate and record PNG/JPEG camera evidence (magic bytes, size cap, SHA-256)",

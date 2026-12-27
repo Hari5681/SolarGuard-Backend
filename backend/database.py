@@ -8,7 +8,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DEFAULT_PANELS = (
     ('SG-P01', 'P01', 'SIM-LAYOUT-1', 'SIM-LOAD', 'SIM-NOT-CALIBRATED', None, None, None),
@@ -300,6 +300,25 @@ def _migrate_v2(conn):
     )
 
 
+def _migrate_v3(conn):
+    """v3 Stage A corrections: evidence review/config binding & per-origin device status."""
+    _add_column_if_missing(conn, 'evidence_items', 'config_rev', 'TEXT')
+    _add_column_if_missing(conn, 'evidence_items', 'reviewed_by', 'TEXT')
+    _add_column_if_missing(conn, 'evidence_items', 'reviewed_at', 'TEXT')
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS device_origin_status(
+        node_id TEXT NOT NULL,
+        data_origin TEXT NOT NULL CHECK(data_origin IN ('device','simulated','replay')),
+        last_seen TEXT,
+        last_boot_id TEXT,
+        last_seq INTEGER,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(node_id, data_origin)
+    );
+    CREATE INDEX IF NOT EXISTS idx_evidence_panel_origin ON evidence_items(panel_id, data_origin, created_at DESC);
+    """)
+
+
 def apply_migrations(conn):
     """Apply pending schema migrations atomically and return final schema version."""
     configure_connection(conn)
@@ -321,6 +340,14 @@ def apply_migrations(conn):
             )
             conn.execute('PRAGMA user_version = 2')
             current = 2
+        if current < 3:
+            _migrate_v3(conn)
+            conn.execute(
+                'INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(?,?,?)',
+                (3, utc_now(), 'Stage A: evidence trust/review fields and per-origin device status'),
+            )
+            conn.execute('PRAGMA user_version = 3')
+            current = 3
     return current
 
 

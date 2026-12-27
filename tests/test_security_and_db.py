@@ -28,7 +28,7 @@ class SecurityAndDatabaseTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_schema_v2_and_backup_and_prune(self):
-        self.assertEqual(self.store.schema_version, 2)
+        self.assertEqual(self.store.schema_version, 3)
         tables = {
             r[0] for r in self.store.connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -44,7 +44,7 @@ class SecurityAndDatabaseTests(unittest.TestCase):
         self.assertTrue(backup_path.is_file())
         check = sqlite3.connect(str(backup_path))
         try:
-            self.assertEqual(check.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(check.execute('PRAGMA user_version').fetchone()[0], 3)
         finally:
             check.close()
 

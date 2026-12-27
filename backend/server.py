@@ -192,7 +192,8 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 if dev.get('data_origin') != 'simulated':
                     return self.send(403, {'error': 'Simulation endpoint requires simulation credential'})
-                return self.send(200, store.simulation())
+                run_id = q.get('run_id', [None])[0]
+                return self.send(200, store.simulation(run_id=run_id))
 
             if path == '/api/v1/events':
                 user = self.auth_user('read')
@@ -225,7 +226,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             if path == '/api/v1/devices':
                 if not self.auth_user('read'):
                     return
-                return self.send(200, {'devices': store.list_devices()})
+                return self.send(200, {'devices': store.list_devices(origin=origin)})
 
             if path == '/api/v1/energy/summary':
                 if not self.auth_user('read'):
@@ -233,7 +234,8 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 bucket = q.get('bucket', ['daily'])[0]
                 if bucket not in ('hourly', 'daily', 'weekly', 'monthly'):
                     return self.send(400, {'error': 'Invalid bucket'})
-                return self.send(200, store.energy_summary(origin=origin or 'device', bucket=bucket))
+                run_id = q.get('run_id', [None])[0]
+                return self.send(200, store.energy_summary(origin=origin or 'device', bucket=bucket, sim_run_id=run_id))
 
             if path == '/api/v1/ai/models':
                 if not self.auth_user('read'):
@@ -338,6 +340,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 '/api/v1/notifications/ack': 'notification:ack',
                 '/api/v1/ai/fuse': 'ai:fuse',
                 '/api/v1/evidence/upload': 'evidence:upload',
+                '/api/v1/evidence/review': 'evidence:upload',
                 '/api/v1/users': 'user:manage',
                 '/api/v1/devices/enroll': 'device:manage',
                 '/api/v1/devices/rotate': 'device:manage',
@@ -364,8 +367,23 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     ok = store.ack_notification(body.get('id'), actor=user['user_id'])
                     return self.send(200, {'acknowledged': ok})
                 if path == '/api/v1/ai/fuse':
-                    res = store.run_fusion(body.get('panel_id'), origin=body.get('origin', 'simulated'), event_id=body.get('event_id'), vision_event=body.get('vision_event'))
+                    res = store.run_fusion(
+                        body.get('panel_id'),
+                        origin=body.get('origin', 'device'),
+                        event_id=body.get('event_id'),
+                        evidence_id=body.get('evidence_id'),
+                        expected_config_rev=body.get('expected_config_rev'),
+                        vision_event=body.get('vision_event'),
+                    )
                     return self.send(200, res)
+                if path == '/api/v1/evidence/review':
+                    rec = store.review_evidence(
+                        evidence_id=body.get('evidence_id'),
+                        vision_class=body.get('vision_class'),
+                        quality=body.get('quality', 'valid'),
+                        reviewer=user['user_id'],
+                    )
+                    return self.send(200, rec)
                 if path == '/api/v1/evidence/upload':
                     panel_id = body.get('panel_id')
                     if panel_id not in PANELS:
@@ -390,6 +408,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                         quality='unknown',
                         vision_class='unknown',
                         data_origin=origin_val,
+                        config_rev=body.get('config_rev'),
                     )
                     return self.send(201, rec)
                 if path == '/api/v1/users':

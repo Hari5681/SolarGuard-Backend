@@ -201,13 +201,28 @@ class Store:
         self.log_security('device.rotate', 'allowed', actor=actor, resource=node_id, detail=f'cred={cred_id}')
         return {'node_id': node_id, 'cred_id': cred_id, 'data_origin': dev['data_origin'], 'token': new_token, 'created_at': stamp}
 
-    def list_devices(self):
+    def list_devices(self, origin=None):
         with self.lock:
-            rows = [dict(r) for r in self.connection.execute('SELECT * FROM devices ORDER BY node_id').fetchall()]
+            if origin and origin != 'all':
+                rows = [dict(r) for r in self.connection.execute('SELECT * FROM devices WHERE data_origin=? ORDER BY node_id', (origin,)).fetchall()]
+            else:
+                rows = [dict(r) for r in self.connection.execute('SELECT * FROM devices ORDER BY node_id').fetchall()]
+            origin_rows = self.connection.execute('SELECT * FROM device_origin_status').fetchall()
+        by_node_origin = {}
+        for orow in origin_rows:
+            by_node_origin.setdefault(orow['node_id'], {})[orow['data_origin']] = {
+                'last_seen': orow['last_seen'],
+                'last_boot_id': orow['last_boot_id'],
+                'last_seq': orow['last_seq'],
+            }
         now_dt = dt.datetime.now(dt.timezone.utc)
         for r in rows:
             r['capabilities'] = json.loads(r.pop('capabilities_json', '[]'))
             r['connectivity'] = assess_connectivity(r.get('last_seen'), now_dt=now_dt)
+            r['connectivity_by_origin'] = {
+                orig: assess_connectivity(info['last_seen'], now_dt=now_dt)
+                for orig, info in by_node_origin.get(r['node_id'], {}).items()
+            }
         return rows
 
     def list_panels(self):
@@ -256,9 +271,19 @@ class Store:
             )
             inserted = c.rowcount == 1
             if inserted:
+                # Track per-(node_id, data_origin) connectivity separately so simulated or
+                # replay heartbeats NEVER overwrite a real device's last_seen/boot/seq state.
                 self.connection.execute(
-                    'UPDATE devices SET last_seen=?, last_boot_id=?, last_seq=?, updated_at=? WHERE node_id=?',
-                    (stamp, e['boot_id'], e['seq'], stamp, e['node_id']),
+                    'INSERT INTO device_origin_status(node_id,data_origin,last_seen,last_boot_id,last_seq,updated_at) '
+                    'VALUES(?,?,?,?,?,?) '
+                    'ON CONFLICT(node_id,data_origin) DO UPDATE SET '
+                    'last_seen=excluded.last_seen, last_boot_id=excluded.last_boot_id, '
+                    'last_seq=excluded.last_seq, updated_at=excluded.updated_at',
+                    (e['node_id'], e['data_origin'], stamp, e['boot_id'], e['seq'], stamp),
+                )
+                self.connection.execute(
+                    'UPDATE devices SET last_seen=?, last_boot_id=?, last_seq=?, updated_at=? WHERE node_id=? AND data_origin=?',
+                    (stamp, e['boot_id'], e['seq'], stamp, e['node_id'], e['data_origin']),
                 )
             if inserted and e['message_type'] == 'panel.anomaly':
                 fid = e.get('fault_id')
@@ -278,6 +303,15 @@ class Store:
                         'UPDATE faults SET last_seen=?, updated_at=?, recurrence_count=? WHERE fault_id=?',
                         (stamp, stamp, new_count, fid),
                     )
+                    if existing['state'] == 'resolved':
+                        self.connection.execute(
+                            'INSERT INTO fault_audit(fault_id,from_state,to_state,actor,reason,created_at) VALUES(?,?,?,?,?,?)',
+                            (fid, 'resolved', 'recurred', e['node_id'], f'{code} (count={new_count})', stamp),
+                        )
+                        self.connection.execute(
+                            "UPDATE notifications SET state='open', message=? WHERE dedup_key=?",
+                            (f'Fault {fid} recurred on {e["panel_id"]} (count={new_count})', f'fault:{fid}'),
+                        )
                 else:
                     self.connection.execute(
                         'INSERT INTO faults(fault_id,panel_id,code,severity,state,first_seen,last_seen,origin,event_id,updated_at,recurrence_count) '
@@ -386,22 +420,79 @@ class Store:
             return c.rowcount > 0
 
     def record_evidence(self, panel_id, meta, event_id=None, roi_id=None, quality='unknown',
-                        vision_class='unknown', score=None, model_version=None, data_origin='device'):
+                        vision_class='unknown', score=None, model_version=None, data_origin='device',
+                        config_rev=None):
         ev_id = 'EVID-' + uuid.uuid4().hex[:16]
         stamp = utc()
         with self.lock, self.connection:
             self.connection.execute(
                 'INSERT INTO evidence_items(evidence_id,panel_id,event_id,storage_key,sha256,mime_type,size_bytes,'
-                'roi_id,quality,vision_class,score,model_version,data_origin,created_at) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'roi_id,quality,vision_class,score,model_version,data_origin,config_rev,created_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     ev_id, panel_id, event_id, meta.get('storage_key'), meta.get('sha256'),
                     meta.get('mime_type'), meta.get('size_bytes'), roi_id, quality,
-                    vision_class, score, model_version, data_origin, stamp,
+                    vision_class, score, model_version, data_origin, config_rev, stamp,
                 ),
             )
         return {'evidence_id': ev_id, 'panel_id': panel_id, 'sha256': meta.get('sha256'),
-                'storage_key': meta.get('storage_key'), 'quality': quality, 'created_at': stamp}
+                'storage_key': meta.get('storage_key'), 'quality': quality, 'data_origin': data_origin,
+                'config_rev': config_rev, 'created_at': stamp}
+
+    def review_evidence(self, evidence_id, vision_class, quality='valid', reviewer='operator'):
+        """Explicitly record a human inspection label on a stored evidence item."""
+        valid_classes = ('visible_soiling', 'shade', 'obstruction', 'visible_damage', 'apparently_clean', 'unknown')
+        if vision_class not in valid_classes:
+            raise InvalidEvent('Invalid vision_class')
+        if quality not in ('valid', 'invalid', 'stale', 'unknown'):
+            raise InvalidEvent('Invalid quality')
+        stamp = utc()
+        with self.lock, self.connection:
+            c = self.connection.execute(
+                'UPDATE evidence_items SET vision_class=?, quality=?, reviewed_by=?, reviewed_at=? WHERE evidence_id=?',
+                (vision_class, quality, reviewer, stamp, evidence_id),
+            )
+            if c.rowcount == 0:
+                raise InvalidEvent('Evidence item not found')
+            row = dict(self.connection.execute('SELECT * FROM evidence_items WHERE evidence_id=?', (evidence_id,)).fetchone())
+        self.log_security('evidence.review', 'allowed', actor=reviewer, resource=evidence_id, detail=f'class={vision_class} quality={quality}')
+        return row
+
+    def _verify_stored_evidence(self, panel_id, origin, evidence_id=None, event_id=None, expected_config_rev=None):
+        """Verify stored camera evidence against panel, origin, event, config_rev, and trust source."""
+        if not evidence_id:
+            return None, False, 'NO_STORED_EVIDENCE_ID'
+        row = self.connection.execute('SELECT * FROM evidence_items WHERE evidence_id=?', (evidence_id,)).fetchone()
+        if not row:
+            return None, False, 'EVIDENCE_NOT_FOUND'
+        if row['panel_id'] != panel_id:
+            return None, False, 'EVIDENCE_PANEL_MISMATCH'
+        if row['data_origin'] != origin:
+            return None, False, 'EVIDENCE_ORIGIN_MISMATCH'
+        if event_id and row['event_id'] and row['event_id'] != event_id:
+            return None, False, 'EVIDENCE_EVENT_MISMATCH'
+        if expected_config_rev and row['config_rev'] and row['config_rev'] != expected_config_rev:
+            return None, False, 'EVIDENCE_CONFIG_REV_MISMATCH'
+        if row['quality'] != 'valid':
+            return dict(row), False, f'EVIDENCE_QUALITY_{str(row["quality"]).upper()}'
+        human_reviewed = bool(row['reviewed_by'] and row['reviewed_at'])
+        model_evaluated = False
+        if row['model_version']:
+            mrow = self.connection.execute(
+                "SELECT status FROM model_registry WHERE version=? AND status='evaluated'",
+                (row['model_version'],),
+            ).fetchone()
+            model_evaluated = mrow is not None
+        if not (human_reviewed or model_evaluated):
+            return dict(row), False, 'UNVERIFIED_MODEL_OR_NO_HUMAN_REVIEW'
+        ev = {
+            'evidence_id': row['evidence_id'],
+            'class': row['vision_class'] or 'unknown',
+            'quality': row['quality'],
+            'model_version': row['model_version'],
+            'reviewed_by': row['reviewed_by'],
+        }
+        return ev, True, 'HUMAN_REVIEWED' if human_reviewed else 'EVALUATED_MODEL'
 
     def ai_decisions(self, panel_id=None, limit=100):
         limit = max(1, min(1000, int(limit)))
@@ -417,18 +508,29 @@ class Store:
             out.append(d)
         return out
 
-    def run_fusion(self, panel_id, origin='simulated', event_id=None, vision_event=None):
+    def run_fusion(self, panel_id, origin='device', event_id=None, evidence_id=None,
+                   expected_config_rev=None, vision_event=None):
         if panel_id not in PANELS:
             raise InvalidEvent('Unknown panel_id')
+        if origin not in ('device', 'simulated', 'replay'):
+            raise InvalidEvent('Invalid origin')
         rows = self.recent('panel.telemetry', limit=10, origin=origin)
         panel_samples = [json.loads(r['payload']) for r in reversed(rows) if r['panel_id'] == panel_id]
         diag = evaluate_panel_samples(panel_samples)
         latest_all = self._latest_panels_by_origin(origin)
         common = detect_common_cause(latest_all)
-        if vision_event is None:
-            v_rows = self.recent('vision.inspect.result', limit=10, origin=origin)
-            vision_event = next((json.loads(r['payload']) for r in v_rows if r['panel_id'] == panel_id), None)
         with self.lock, self.connection:
+            if vision_event is not None and not evidence_id:
+                # Never trust arbitrary inline vision metadata as a confirmed inspection!
+                verified_ev, trusted, trust_reason = None, False, 'UNTRUSTED_INLINE_VISION'
+            else:
+                verified_ev, trusted, trust_reason = self._verify_stored_evidence(
+                    panel_id=panel_id,
+                    origin=origin,
+                    evidence_id=evidence_id,
+                    event_id=event_id,
+                    expected_config_rev=expected_config_rev,
+                )
             has_crit = self.connection.execute(
                 "SELECT 1 FROM faults WHERE origin=? AND severity='critical' AND state!='resolved'", (origin,)
             ).fetchone() is not None
@@ -436,27 +538,29 @@ class Store:
             decision = fuse_evidence(
                 panel_id=panel_id,
                 electrical_status=diag['status'],
-                vision_event=vision_event,
+                vision_event=verified_ev,
                 data_quality=data_qual,
                 common_cause=common['detected'],
                 critical_fault=has_crit,
                 data_origin=origin,
                 event_id=event_id,
+                vision_trusted=trusted,
+                vision_trust_reason=trust_reason,
             )
             record_decision(self.connection, decision)
         return {'diagnostics': diag, 'common_cause': common, 'decision': decision}
 
-    def energy_summary(self, origin='device', bucket='daily', limit=2000):
+    def energy_summary(self, origin='device', bucket='daily', limit=2000, sim_run_id=None):
         with self.lock:
-            return summarize_energy(self.connection, origin=origin, bucket=bucket, limit=limit)
+            return summarize_energy(self.connection, origin=origin, bucket=bucket, limit=limit, sim_run_id=sim_run_id)
 
     def models(self):
         with self.lock:
             return list_models(self.connection)
 
-    def simulation(self):
+    def simulation(self, run_id=None):
         with self.lock, self.connection:
-            return self.workflow.snapshot()
+            return self.workflow.snapshot(run_id=run_id)
 
     def _latest_panels_by_origin(self, origin=None):
         """Query the latest panel.telemetry per panel directly via SQL (no 600-row truncation)."""
@@ -508,50 +612,73 @@ class Store:
             'warning_escalation': warn_count > 3,
         }
 
-    def overview(self, origin=None):
-        """Return system overview with strict origin isolation and node connectivity."""
-        now_dt = dt.datetime.now(dt.timezone.utc)
-        panels = self._latest_panels_by_origin(origin=origin)
-        vision = self._latest_event('vision.inspect.result', origin=origin)
-        robot = self._latest_event('robot.status', origin=origin)
-        dock = self._latest_event('dock.status', origin=origin)
-        simulation = self.simulation()
-        all_faults = self.faults(origin=origin)
+    def _view_for_origin(self, single_origin, now_dt):
+        panels = self._latest_panels_by_origin(origin=single_origin)
+        vision = self._latest_event('vision.inspect.result', origin=single_origin)
+        robot = self._latest_event('robot.status', origin=single_origin)
+        dock = self._latest_event('dock.status', origin=single_origin)
+        origin_faults = self.faults(origin=single_origin)
+        return {
+            'origin': single_origin,
+            'panels': panels,
+            'vision': vision,
+            'robot': robot,
+            'dock': dock,
+            'faults': origin_faults,
+            'alarm': self._alarm_for_faults(origin_faults),
+            'connectivity': {
+                'panels': {p: assess_connectivity(panels[p]['received_at'] if panels[p] else None, now_dt=now_dt) for p in PANELS},
+                'robot': assess_connectivity(robot['received_at'] if robot else None, now_dt=now_dt),
+                'dock': assess_connectivity(dock['received_at'] if dock else None, now_dt=now_dt),
+                'vision': assess_connectivity(vision['received_at'] if vision else None, now_dt=now_dt),
+            },
+            'common_cause': detect_common_cause(panels),
+        }
 
-        # Device alarms are strictly isolated from simulated faults!
-        device_faults = [f for f in all_faults if f['origin'] == 'device']
-        sim_faults = [f for f in all_faults if f['origin'] == 'simulated']
+    def overview(self, origin=None):
+        """Return system overview defaulting strictly to `device` provenance.
+
+        Simulated or replay events NEVER overwrite default real-device operational views.
+        When `origin='all'` is requested explicitly, provenance is partitioned under
+        `by_origin` rather than silently merged.
+        """
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        effective = origin or 'device'
+        simulation = self.simulation()
+        sim_view = self._view_for_origin('simulated', now_dt)
+        device_view = self._view_for_origin('device', now_dt)
+
+        primary = device_view if effective == 'all' else self._view_for_origin(effective, now_dt)
         sim_present = any(
             (
                 self.connection.execute("SELECT 1 FROM events WHERE origin='simulated' LIMIT 1").fetchone(),
-                bool(sim_faults),
+                bool(sim_view['faults']),
                 bool(simulation['jobs']),
             )
         )
 
-        connectivity = {
-            'panels': {p: assess_connectivity(panels[p]['received_at'] if panels[p] else None, now_dt=now_dt) for p in PANELS},
-            'robot': assess_connectivity(robot['received_at'] if robot else None, now_dt=now_dt),
-            'dock': assess_connectivity(dock['received_at'] if dock else None, now_dt=now_dt),
-            'vision': assess_connectivity(vision['received_at'] if vision else None, now_dt=now_dt),
-        }
-
-        return {
+        result = {
             'now': utc(),
             'schema_version': SCHEMA_VERSION,
-            'origin_filter': origin or 'all',
-            'panels': panels,
-            'vision': vision,
+            'origin_filter': effective,
+            'panels': primary['panels'],
+            'vision': primary['vision'],
             'simulation': simulation,
-            'robot': robot,
-            'dock': dock,
-            'faults': all_faults,
+            'robot': primary['robot'],
+            'dock': primary['dock'],
+            'faults': primary['faults'],
             'maintenance': self.maintenance(),
-            # Top-level alarm strictly reflects real device faults (never simulated!)
-            'alarm': self._alarm_for_faults(device_faults),
-            'simulated_alarm': self._alarm_for_faults(sim_faults),
-            'connectivity': connectivity,
-            'common_cause': detect_common_cause(panels),
+            'alarm': device_view['alarm'],
+            'simulated_alarm': sim_view['alarm'],
+            'connectivity': primary['connectivity'],
+            'common_cause': primary['common_cause'],
             'simulation_present': sim_present,
             'hardware_actuation_enabled': False,
         }
+        if effective == 'all':
+            result['by_origin'] = {
+                'device': device_view,
+                'simulated': sim_view,
+                'replay': self._view_for_origin('replay', now_dt),
+            }
+        return result

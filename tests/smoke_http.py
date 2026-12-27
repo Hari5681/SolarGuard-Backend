@@ -48,7 +48,10 @@ def main():
                                         env=env, capture_output=True, text=True, check=True)
                 print(result.stdout.strip())
                 assert f'-> {expected} ' in result.stdout
-            code, body = api('/api/v1/status', operator)
+            # Default /api/v1/status is strictly real-device (never overwritten by simulation)
+            def_code, def_body = api('/api/v1/status', operator)
+            assert def_code == 200 and not any(json.loads(def_body)['panels'].values())
+            code, body = api('/api/v1/status?origin=simulated', operator)
             status = json.loads(body)
             assert code == 200 and all(status['panels'].values()) and len(status['simulation']['jobs']) == 3
             assert status['robot']['received_at'] and status['dock']['received_at']
