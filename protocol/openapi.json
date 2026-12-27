@@ -52,6 +52,9 @@
         }
       }
     },
+    "/api/v1/auth/me": {
+      "get": { "summary": "Return currently authenticated user identity and role", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Current user profile" }, "401": { "description": "Unauthenticated" } } }
+    },
     "/api/v1/auth/logout": {
       "post": {
         "summary": "Revoke active bearer session token",
@@ -132,6 +135,13 @@
         "responses": { "200": { "description": "text/event-stream payload" } }
       }
     },
+    "/api/v1/events/stream": {
+      "get": {
+        "summary": "Continuous authenticated Server-Sent Events (SSE) stream (bounded interval/max_events)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Streaming text/event-stream" } }
+      }
+    },
     "/api/v1/history": {
       "get": {
         "summary": "Bounded event history with optional type, origin, and limit filtering",
@@ -191,6 +201,9 @@
         "security": [{ "bearerAuth": [] }],
         "responses": { "200": { "description": "Fusion diagnostics, common-cause check, and persisted decision" } }
       }
+    },
+    "/api/v1/evidence/{evidence_id}/image": {
+      "get": { "summary": "Retrieve persisted image bytes for stored evidence (RBAC read, path-traversal guarded)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Image bytes" }, "404": { "description": "Not found" } } }
     },
     "/api/v1/evidence/review": {
       "post": {

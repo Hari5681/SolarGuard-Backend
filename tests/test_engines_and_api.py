@@ -168,11 +168,11 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(self._req('/api/v1/maintenance', token=v_tok, data={'panel_id': 'SG-P01', 'description': 'blocked'})[0], 403)
         self.assertEqual(self._req('/api/v1/audit/security', token=v_tok)[0], 403)
 
-        # Evidence upload validation (real PNG IHDR 64x64)
+        # E0.6: Without Pillow/OpenCV installed, upload endpoint fails safely with 503 instead of trusting headers
         png_b64 = base64.b64encode(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00@\x00\x00\x00@\x08\x02\x00\x00\x00').decode('ascii')
         code, _, body = self._req('/api/v1/evidence/upload', token=self.op_tok, data={'panel_id': 'SG-P01', 'filename': 'test.png', 'data_base64': png_b64})
-        self.assertEqual(code, 201)
-        self.assertTrue(json.loads(body)['evidence_id'].startswith('EVID-'))
+        self.assertEqual(code, 503)
+        self.assertIn(b'IMAGE_DECODER_UNAVAILABLE', body)
 
         # Fusion, PDF, CSV, energy, SSE
         code, _, body = self._req('/api/v1/ai/fuse', token=self.op_tok, data={'panel_id': 'SG-P02', 'origin': 'simulated'})

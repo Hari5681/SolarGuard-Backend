@@ -31,7 +31,7 @@ ROLE_PERMISSIONS = {
 }
 
 from pathlib import Path
-from ai.quality import parse_image_dimensions
+from ai.quality import DecoderUnavailableError, decode_image_safely, parse_image_dimensions
 
 SAFE_FILENAME_RE = re.compile(r'[^A-Za-z0-9._-]')
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB hard cap for uploaded images
@@ -91,13 +91,17 @@ def csv_safe(value):
     return text
 
 
-def validate_image_upload(data, filename='upload.bin', max_bytes=MAX_IMAGE_BYTES):
-    """Validate uploaded image bytes by magic header, real dimensions/pixel cap, size cap & safe filename."""
+def validate_image_upload(data, filename='upload.bin', max_bytes=MAX_IMAGE_BYTES, require_decoder=False):
+    """Validate uploaded image bytes by magic header, dimensions, pixel cap, size cap & optional full decode."""
     if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
         raise ValueError('Empty image upload')
     if len(data) > max_bytes:
         raise ValueError(f'Image exceeds maximum allowed size ({max_bytes} bytes)')
-    width, height, mime = parse_image_dimensions(data)
+    if require_decoder:
+        decoded = decode_image_safely(data)
+        width, height, mime = decoded['width'], decoded['height'], decoded['mime_type']
+    else:
+        width, height, mime = parse_image_dimensions(data)
     ext = '.png' if mime == 'image/png' else '.jpg'
     clean_stem = SAFE_FILENAME_RE.sub('_', (filename or 'image').rsplit('/', 1)[-1].rsplit('\\', 1)[-1])[:40]
     digest = hashlib.sha256(data).hexdigest()

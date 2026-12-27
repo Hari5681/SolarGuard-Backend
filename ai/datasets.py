@@ -1,13 +1,14 @@
 """D3 — Dataset manifest validation, duplicate detection, class balance & leak-free grouped splits."""
 from collections import Counter, defaultdict
 import hashlib
+from pathlib import Path
 import random
 
 from ai import VISION_CLASSES
 
 
-def validate_manifest(manifest):
-    """Validate a dataset manifest and detect duplicates, bad labels, and session leakage."""
+def validate_manifest(manifest, base_dir=None):
+    """Validate a dataset manifest; rejects duplicates, cross-split leakage, and bad file hashes (E0.4)."""
     if not isinstance(manifest, dict):
         raise ValueError('Manifest must be a JSON object')
     version = manifest.get('dataset_version')
@@ -20,8 +21,10 @@ def validate_manifest(manifest):
     errors = []
     seen_hashes = {}
     duplicates = []
+    hash_mismatches = []
     class_counts = Counter()
     sessions_to_splits = defaultdict(set)
+    base = Path(base_dir).resolve() if base_dir else None
 
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
@@ -45,6 +48,14 @@ def validate_manifest(manifest):
             duplicates.append({'sha256': sha, 'first_index': seen_hashes[sha], 'dup_index': idx})
         else:
             seen_hashes[sha] = idx
+        if base is not None and isinstance(item.get('path'), str):
+            candidate = (base / item['path']).resolve()
+            if not str(candidate).startswith(str(base)):
+                errors.append(f'item[{idx}] path escapes base_dir')
+            elif candidate.is_file() and isinstance(sha, str) and len(sha) == 64:
+                actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                if actual.lower() != sha.lower():
+                    hash_mismatches.append({'index': idx, 'expected': sha, 'actual': actual})
         if split in ('train', 'val', 'test') and session:
             sessions_to_splits[f'{session}::{scene}'].add(split)
 
@@ -55,10 +66,11 @@ def validate_manifest(manifest):
     ]
     return {
         'dataset_version': version,
-        'valid': not errors and not leakage,
+        'valid': not errors and not leakage and not duplicates and not hash_mismatches,
         'item_count': len(items),
         'unique_hashes': len(seen_hashes),
         'duplicates': duplicates,
+        'hash_mismatches': hash_mismatches,
         'class_balance': {cls: class_counts.get(cls, 0) for cls in VISION_CLASSES},
         'split_leakage': leakage,
         'errors': errors,
@@ -70,20 +82,20 @@ def validate_manifest(manifest):
 
 
 def group_split_items(items, seed=42, train_ratio=0.7, val_ratio=0.15):
-    """Assign train/val/test strictly by (session_id, scene_id) group to prevent frame leakage."""
+    """Assign train/val/test strictly by (session_id, scene_id); requires >= 3 distinct groups (E0.5)."""
     groups = defaultdict(list)
     for item in items:
         key = (item.get('session_id', 'unknown'), item.get('scene_id', item.get('session_id', 'unknown')))
         groups[key].append(dict(item))
     keys = sorted(groups.keys())
+    n = len(keys)
+    if n < 3:
+        raise ValueError(f'Insufficient distinct session/scene groups for train/val/test split (got {n}, minimum 3)')
     rng = random.Random(int(seed))
     rng.shuffle(keys)
 
-    n = len(keys)
-    n_train = max(1, int(round(n * train_ratio))) if n >= 3 else max(1, n - 1 if n > 1 else 1)
-    n_val = max(1, int(round(n * val_ratio))) if n >= 3 else (1 if n == 2 else 0)
-    if n_train + n_val >= n and n >= 3:
-        n_val = max(1, n - n_train - 1)
+    n_train = max(1, min(n - 2, int(round(n * train_ratio))))
+    n_val = max(1, min(n - n_train - 1, int(round(n * val_ratio))))
 
     result = []
     for i, k in enumerate(keys):

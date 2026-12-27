@@ -1,6 +1,8 @@
 """SolarGuard event validator and durable SQLite state. Simulation is not measurement."""
 import datetime as dt
+import hashlib
 import json
+from pathlib import Path
 import sqlite3
 import threading
 import uuid
@@ -33,8 +35,9 @@ def validate(e):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, evidence_dir=None):
         self.db_path = str(path)
+        self.evidence_dir = Path(evidence_dir) if evidence_dir else None
         self.connection = sqlite3.connect(self.db_path, check_same_thread=False)
         self.lock = threading.RLock()
         with self.lock:
@@ -365,8 +368,9 @@ class Store:
         return {'accepted': inserted, 'duplicate': not inserted, 'received_at': stamp}
 
     # ── Queries ───────────────────────────────────────────────────────────────
-    def recent(self, kind=None, limit=120, origin=None):
+    def recent(self, kind=None, limit=120, origin=None, offset=0, since=None, until=None):
         limit = max(1, min(2000, int(limit)))
+        offset = max(0, int(offset))
         clauses, params = [], []
         if kind:
             clauses.append('message_type=?')
@@ -374,10 +378,16 @@ class Store:
         if origin and origin != 'all':
             clauses.append('origin=?')
             params.append(origin)
+        if since:
+            clauses.append('received_at>=?')
+            params.append(since)
+        if until:
+            clauses.append('received_at<=?')
+            params.append(until)
         where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
-        params.append(limit)
+        params.extend([limit, offset])
         with self.lock:
-            rows = self.connection.execute(f'SELECT * FROM events{where} ORDER BY id DESC LIMIT ?', params)
+            rows = self.connection.execute(f'SELECT * FROM events{where} ORDER BY id DESC LIMIT ? OFFSET ?', params)
             return [dict(r) for r in rows]
 
     def faults(self, origin=None):
@@ -506,9 +516,14 @@ class Store:
         self.log_security('evidence.review', 'allowed', actor=reviewer, resource=evidence_id, detail=f'class={vision_class} quality={quality}')
         return row
 
+    def get_evidence(self, evidence_id):
+        with self.lock:
+            row = self.connection.execute('SELECT * FROM evidence_items WHERE evidence_id=?', (evidence_id,)).fetchone()
+            return dict(row) if row else None
+
     def _verify_stored_evidence(self, panel_id, origin, evidence_id=None, event_id=None,
-                                expected_config_rev=None, max_age_seconds=120):
-        """Strictly verify stored evidence: mandatory event_id, config_rev, ROI, freshness, origin, and trust source."""
+                                expected_config_rev=None, max_age_seconds=120, require_persisted_file=False):
+        """Strictly verify stored evidence: event_id, config_rev, ROI, freshness, origin, hash & persisted bytes (E0.7)."""
         if not evidence_id:
             return None, False, 'NO_STORED_EVIDENCE_ID'
         row = self.connection.execute('SELECT * FROM evidence_items WHERE evidence_id=?', (evidence_id,)).fetchone()
@@ -530,6 +545,17 @@ class Store:
             return dict(row), False, 'EVIDENCE_ROI_MISMATCH'
         if row['quality'] != 'valid':
             return dict(row), False, f'EVIDENCE_QUALITY_{str(row["quality"]).upper()}'
+        if not row['storage_key'] or not isinstance(row['sha256'], str) or len(row['sha256']) != 64:
+            return dict(row), False, 'EVIDENCE_METADATA_INCOMPLETE'
+        if self.evidence_dir is not None or require_persisted_file:
+            if self.evidence_dir is None:
+                return dict(row), False, 'EVIDENCE_FILE_MISSING'
+            fpath = (self.evidence_dir / row['storage_key']).resolve()
+            if fpath.parent != self.evidence_dir.resolve() or not fpath.is_file():
+                return dict(row), False, 'EVIDENCE_FILE_MISSING'
+            actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            if actual_sha.lower() != row['sha256'].lower():
+                return dict(row), False, 'EVIDENCE_HASH_MISMATCH'
         # Enforce capture freshness
         try:
             age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(row['created_at'].replace('Z', '+00:00'))).total_seconds()

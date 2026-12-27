@@ -8,6 +8,43 @@ MAX_IMAGE_DIM = 8192
 MAX_IMAGE_PIXELS = 4096 * 4096  # ~16.7 MP hard cap to prevent decompression bombs
 
 
+class DecoderUnavailableError(RuntimeError):
+    """Raised when no maintained image decoder (Pillow or OpenCV) is installed."""
+
+
+def decode_image_safely(data):
+    """Fully decode image bytes with a maintained decoder & resource limits (E0.6).
+
+    Never trusts headers alone: fails safely with DecoderUnavailableError when neither
+    Pillow nor OpenCV is installed.
+    """
+    # Validate container dimensions first to reject obvious bombs early
+    width, height, mime = parse_image_dimensions(data)
+    try:
+        from PIL import Image
+        import io
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            actual_w, actual_h = img.size
+            if actual_w != width or actual_h != height:
+                raise ValueError('Image header and decoded dimensions mismatch')
+            return {'width': actual_w, 'height': actual_h, 'mime_type': mime, 'decoder': 'pillow'}
+    except ImportError:
+        pass
+    try:
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(data, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise ValueError('OpenCV failed to decode image bytes')
+        actual_h, actual_w = frame.shape[:2]
+        return {'width': actual_w, 'height': actual_h, 'mime_type': mime, 'decoder': 'opencv'}
+    except ImportError:
+        raise DecoderUnavailableError('IMAGE_DECODER_UNAVAILABLE')
+
+
 def parse_image_dimensions(data):
     """Extract actual (width, height, mime_type) from PNG or JPEG binary headers without Pillow/OpenCV."""
     if not isinstance(data, (bytes, bytearray)) or len(data) < 24:

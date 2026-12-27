@@ -136,7 +136,50 @@ class SimulationRunner:
         pid = m['panel_id']
         job_id = m['job_id']
 
-        # D0.2: Recheck hardware/safety interlocks during EVERY active mission stage
+    # D0.2/E0.2: Recheck hardware/safety interlocks, target validity, expiry & comm loss at EVERY stage
+        if pid not in PANEL_IDS:
+            self.metrics['blocked_safety'] += 1
+            self.metrics['maintenance_escalations'] += 1
+            self.robot.state = 'stopped_safe'
+            self.robot.target_panel = None
+            out.extend(self._deliver(self._envelope(
+                'job.result', 'SG-ROBOT', 'SG-P01', job_id=job_id,
+                status='failed', cleaning_outcome='aborted_invalid_panel', dock_outcome='unknown',
+                reason_codes=['INVALID_PANEL_ID'],
+            ), sink))
+            self.mission = None
+            return out
+
+        if self.step_index > m.get('expires_step', self.step_index + 1):
+            self.metrics['maintenance_escalations'] += 1
+            self.escalated_panels.add(pid)
+            self.robot.state = 'docked'
+            self.robot.target_panel = None
+            out.extend(self._deliver(self._envelope(
+                'job.result', 'SG-ROBOT', pid, job_id=job_id,
+                status='cancelled', cleaning_outcome='expired', dock_outcome='unknown',
+                reason_codes=['COMMAND_EXPIRED'],
+            ), sink))
+            self.mission = None
+            return out
+
+        if pid not in delivered_obs:
+            m['comm_loss_ticks'] = m.get('comm_loss_ticks', 0) + 1
+            if m['comm_loss_ticks'] >= 2 or stage == 'verifying':
+                self.metrics['maintenance_escalations'] += 1
+                self.escalated_panels.add(pid)
+                self.robot.state = 'stopped_safe'
+                self.robot.target_panel = None
+                out.extend(self._deliver(self._envelope(
+                    'job.result', 'SG-ROBOT', pid, job_id=job_id,
+                    status='failed', cleaning_outcome='aborted_comm_loss', dock_outcome='unknown',
+                    reason_codes=['COMMUNICATION_LOST'],
+                ), sink))
+                self.mission = None
+                return out
+        else:
+            m['comm_loss_ticks'] = 0
+
         safety_ok = self.robot.can_move(self.battery) and (not self.warehouse.charge_allowed)
         if stage in ('cleaning', 'returning') and not safety_ok:
             self.metrics['blocked_safety'] += 1
@@ -335,8 +378,17 @@ class SimulationRunner:
                     score=cam['score'],
                     **{'class': cam['class']},
                 )
-                cam_events.append(cam_ev)
-                return cam_ev
+                # E0.1: Deliver vision packet through NetworkModel BEFORE policy sees it!
+                sent_cam = self._deliver(cam_ev, sink)
+                if not sent_cam:
+                    return {
+                        'class': 'unknown',
+                        'quality': 'unknown',
+                        'roi_id': None,
+                        'identity_confirmed': False,
+                        'reason_codes': ['VISION_PACKET_DROPPED'],
+                    }
+                return sent_cam[0]
 
             pol_obs = PolicyObservation(
                 step=self.step_index,
@@ -351,8 +403,6 @@ class SimulationRunner:
                 escalated_panels=tuple(sorted(self.escalated_panels)),
             )
             dec = self.policy.decide(pol_obs)
-            for cev in cam_events:
-                delivered.extend(self._deliver(cev, sink))
             self.metrics['inspection_count'] += int(dec.get('inspections', 0))
             if dec.get('abstained'):
                 self.metrics['abstentions'] += 1
@@ -369,7 +419,14 @@ class SimulationRunner:
                     'panel.anomaly', 'SG-PANEL', target,
                     fault_id=fid, event_id=fid, fault_code='PERFORMANCE_ANOMALY', severity='warning'
                 ), sink))
-                self.mission = {'job_id': job_id, 'panel_id': target, 'stage': 'requested', 'before_ratio': None}
+                self.mission = {
+                    'job_id': job_id,
+                    'panel_id': target,
+                    'stage': 'requested',
+                    'before_ratio': None,
+                    'expires_step': self.step_index + 8,
+                    'comm_loss_ticks': 0,
+                }
 
         delivered.extend(self._deliver(self._envelope(
             'robot.status', 'SG-ROBOT',
