@@ -33,7 +33,7 @@ def main():
         try:
             for _ in range(50):
                 try:
-                    if api('/')[0] == 200:
+                    if api('/api/v1/health')[0] == 200:
                         break
                 except OSError:
                     time.sleep(.1)

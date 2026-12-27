@@ -151,10 +151,16 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             if origin not in (None, 'device', 'simulated', 'replay', 'all'):
                 return self.send(400, {'error': 'Invalid origin filter'})
 
-            if path in ('/', '/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/sw.js'):
-                file = ROOT / 'frontend' / ('index.html' if path == '/' else path.lstrip('/'))
-                mime = {'.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json'}.get(file.suffix, 'text/plain')
-                return self.send(200, file.read_bytes(), mime) if file.is_file() else self.send(404, {'error': 'Not found'})
+            if path == '/':
+                return self.send(200, {
+                    'service': 'SolarGuard AI Backend API',
+                    'api_version': API_VERSION,
+                    'contract_version': '0.1',
+                    'schema_version': SCHEMA_VERSION,
+                    'health': '/api/v1/health',
+                    'openapi': '/api/v1/openapi.json',
+                    'hardware_actuation_enabled': False,
+                })
 
             if path == '/api/v1/health':
                 return self.send(200, {

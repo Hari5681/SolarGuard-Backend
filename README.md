@@ -1,15 +1,37 @@
-# SolarGuard AI — Local Software Foundation (2026-12-27)
+# SolarGuard-Backend
 
-**Status: SOFTWARE PROTOTYPE / SYNTHETIC; not hardware-connected or safety certified.**
+Standalone modular backend repository for **SolarGuard AI** (final-year ECE project), migrated via `git subtree split --prefix=software` from the master repository [Hari5681/SolarGuard-AI](https://github.com/Hari5681/SolarGuard-AI).
 
-Independent software workstream for the three-panel SolarGuard project. Existing canonical `00_Project_Master/INTERFACE_CONTRACT.md`, firmware, ML baseline, and `06_IoT_Dashboard/index.html` CSV viewer remain unchanged.
+- **Web client:** `https://github.com/Hari5681/SolarGuard-Web` (separate repo; static frontend assets removed from this backend)
+- **Mobile client:** `https://github.com/Hari5681/SolarGuard-Mobile` (separate repo)
+- **Master hardware/research/integration repo:** `https://github.com/Hari5681/SolarGuard-AI`
 
-Architecture: local Python REST gateway -> SQLite event registry -> responsive browser dashboard; seeded simulator publishes the same JSON envelope future devices will use. Prefer one central authoritative state backend over separate robot/panel dashboards. Keep internet independence. Fixed-camera classification, calibrated energy recovery, motion/charging interlocks, and hardware deployment remain pending.
+**Status: Modular Backend v0.2 — `HOST-TESTED / SYNTHETIC`.** Not hardware-connected, not safety-certified, not LAN/WAN TLS-hardened. Physical motor and charging actuation remain **hard-disabled** (`403 HARDWARE_ACTUATION_DISABLED`).
 
-The software feature branch contains the runnable source. Begin with the backend, then independently develop web and mobile clients against its shared REST API. See [client development and local Codex setup](docs/CLIENT_DEVELOPMENT.md).
+## Architecture & Key Modules
+Pure Python 3.10+ standard library + SQLite (WAL, `PRAGMA user_version = 2` migrations):
+- `backend/database.py` — Schema migrations, indexes, online backup, dry-run-default retention.
+- `backend/security.py` — Salted `scrypt` password hashing, SHA-256 token digests, RBAC (`admin`, `operator`, `technician`, `viewer`), rate limiter, CSV formula neutralization, PNG/JPEG upload validation.
+- `backend/core.py` — Authoritative event store, origin-isolated alarms (`device` vs `simulated`), per-node credential binding, fault audit, maintenance tickets, notifications.
+- `backend/workflow.py` — Persistent simulation-only cleaning job state machine (`SIM-` run-scoped critical checks, expiry, ACK matching, safety interlocks, comparable recovery checks).
+- `backend/engines/` — `quality`, `energy`, `anomaly`, `vision` (interface only; no trained RGB weights), `fusion`, `reporting` (safe CSV + PDF 1.4).
+- `backend/server.py` — Localhost-only API gateway (`/api/v1/*`, `/api/v1/health`, `/api/v1/meta`, `/api/v1/openapi.json`, `/api/v1/events` SSE).
+- `protocol/openapi.json` — Machine-readable OpenAPI 3.1 contract.
+- `simulator/` — Generic telemetry replay and 6 closed-loop fixture scenarios.
+- `docs/ADVANCED_BACKEND_SPEC.md` — Engine matrix (E01–E17), FastAPI evaluation, DB design, OWASP API Top 10 checklist, AI evaluation plan.
 
-Software decisions: Python standard library (easy Windows setup), SQLite persistence (no separate DB service), vanilla JS responsive PWA (avoids unnecessary build tooling), REST v0.1 first (MQTT bridge later without payload rewrites), and device/data-origin separation.
+## Run Locally (Windows PowerShell)
+```powershell
+$env:SOLARGUARD_TOKEN = 'replace-with-long-local-operator-secret'
+$env:SOLARGUARD_DEVICE_TOKEN = 'replace-with-different-long-local-sim-secret'
+python -m backend.server
+```
+Verify API health at `http://127.0.0.1:8765/api/v1/health` and OpenAPI at `http://127.0.0.1:8765/api/v1/openapi.json`.
 
-Security: prototype binds only localhost, requires distinct operator/device bearer tokens, and denies all motion and charging commands. Do **not** expose to public networks or connect motors using this prototype. Simulated state never authorizes real activity.
-
-Read `software/docs/HANDOVER.md` and `software/protocol/README.md` for integration scope, caveats and tests. The original project's 29 C++ and five Python baseline tests remain historical evidence, not rerun results.
+Run tests:
+```powershell
+python -m compileall -q backend simulator tests
+python -m unittest discover -s tests -v
+python -m tests.smoke_http
+```
+Do **not** commit `.env`, tokens, SQLite databases, or private images. Keep bound to localhost until TLS and network security are reviewed.

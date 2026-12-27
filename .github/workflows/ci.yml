@@ -1,0 +1,20 @@
+name: SolarGuard Backend CI
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate syntax and run backend unit and HTTP smoke tests
+        run: |
+          python -m compileall -q backend simulator tests
+          python -m unittest discover -s tests -v
+          python -m tests.smoke_http
