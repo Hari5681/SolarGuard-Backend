@@ -1,0 +1,97 @@
+"""E06/E07/E08 — Explainable multimodal AI evidence-fusion engine.
+
+Combines electrical evidence, camera evidence, data quality, common-cause irradiance
+drops, and critical fault interlocks. AI recommends an action; it NEVER directly
+issues physical motor or charging commands.
+"""
+import datetime as dt
+import json
+import uuid
+
+FUSION_VERSION = 'fusion-rules-v1.0'
+
+
+def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='valid',
+                  common_cause=False, critical_fault=False, data_origin='simulated', event_id=None):
+    """Apply the SolarGuard evidence fusion matrix with conservative abstention."""
+    vision_class = (vision_event or {}).get('class', 'unknown')
+    vision_quality = (vision_event or {}).get('quality', 'unknown')
+    model_version = (vision_event or {}).get('model_version')
+    evidence_refs = []
+    if event_id:
+        evidence_refs.append(event_id)
+    if (vision_event or {}).get('evidence_id'):
+        evidence_refs.append(vision_event['evidence_id'])
+
+    if critical_fault:
+        decision = ('critical_safety_fault', 'low', 'critical', 'immediate_alarm_inhibit',
+                    'Active critical fault inhibits any automated cleaning recommendation.')
+    elif data_quality != 'valid':
+        decision = ('sensor_or_data_issue', 'high', 'warning', 'sensor_investigation',
+                    f'Telemetry quality is {data_quality}; cannot trust readings for cleaning.')
+    elif common_cause:
+        decision = ('environmental_drop', 'medium', 'info', 'investigate_irradiance',
+                    'All panels dropped simultaneously; investigate shared cloud/light condition.')
+    elif electrical_status == 'normal' and vision_class in ('apparently_clean', 'unknown'):
+        decision = ('normal', 'low', 'info', 'monitor',
+                    'Electrical output is within expected range.')
+    elif electrical_status == 'persistent_anomaly':
+        if vision_quality != 'valid' or vision_class == 'unknown':
+            decision = ('unknown_insufficient_evidence', 'high', 'warning', 'unknown_no_dispatch',
+                        f'Vision evidence is unavailable/unreliable (quality={vision_quality}, class={vision_class}).')
+        elif vision_class == 'visible_soiling':
+            decision = ('confirmed_visible_soiling', 'medium', 'warning', 'cleaning_candidate',
+                        'Persistent electrical deficit corroborated by visible soiling.')
+        elif vision_class == 'shade':
+            decision = ('partial_shading', 'medium', 'warning', 'investigate_shading',
+                        'Persistent deficit appears consistent with shading; cleaning not indicated.')
+        elif vision_class == 'obstruction':
+            decision = ('obstruction', 'medium', 'warning', 'manual_inspection',
+                        'Visible obstruction detected; manual clearance required.')
+        elif vision_class == 'visible_damage':
+            decision = ('visible_damage', 'low', 'critical', 'manual_damage_inspection',
+                        'Visible surface damage detected; inhibit cleaning and inspect manually.')
+        elif vision_class == 'apparently_clean':
+            decision = ('electrical_anomaly_clean_surface', 'medium', 'warning', 'manual_electrical_inspection',
+                        'Surface appears clean despite electrical deficit; inspect wiring/load/module.')
+        else:
+            decision = ('unknown_insufficient_evidence', 'high', 'warning', 'unknown_no_dispatch',
+                        'Unrecognized vision class.')
+    else:
+        decision = ('unknown_insufficient_evidence', 'high', 'info', 'monitor',
+                    f'Electrical status is {electrical_status}; continue monitoring.')
+
+    category, uncertainty, severity, action, reason = decision
+    return {
+        'decision_id': 'DEC-' + uuid.uuid4().hex[:16],
+        'panel_id': panel_id,
+        'event_id': event_id,
+        'detector_version': FUSION_VERSION,
+        'model_version': model_version,
+        'fault_category': category,
+        'uncertainty': uncertainty,
+        'severity': severity,
+        'recommended_action': action,
+        'reason': reason,
+        'evidence_refs': evidence_refs,
+        'data_origin': data_origin,
+        'physical_actuation_authorized': False,
+        'created_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
+    }
+
+
+def record_decision(conn, decision):
+    """Persist an explainable fusion decision to SQLite."""
+    conn.execute(
+        'INSERT INTO ai_decisions(decision_id,panel_id,event_id,detector_version,model_version,'
+        'fault_category,uncertainty,severity,recommended_action,reason,evidence_json,data_origin,created_at) '
+        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        (
+            decision['decision_id'], decision['panel_id'], decision['event_id'],
+            decision['detector_version'], decision['model_version'], decision['fault_category'],
+            decision['uncertainty'], decision['severity'], decision['recommended_action'],
+            decision['reason'], json.dumps(decision['evidence_refs']), decision['data_origin'],
+            decision['created_at'],
+        ),
+    )
+    return decision

@@ -1,73 +1,447 @@
-"""SolarGuard localhost-only REST gateway. Never expose this prototype to LAN/WAN."""
-import csv
+"""SolarGuard localhost-only REST gateway. Never expose this prototype to LAN/WAN.
+
+Supports zero-dependency local execution (Python 3.10+ stdlib), strict RBAC/device
+token separation, rate limiting, security headers, SSE real-time updates, OpenAPI
+contract serving, and disabled-by-default hardware actuation.
+"""
+import base64
 import hmac
-import io
 import json
 import os
-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse,parse_qs
-from backend.core import Store,InvalidEvent
-ROOT=Path(__file__).resolve().parents[1]
-store=Store(Path(os.environ.get('SOLARGUARD_DB',str(ROOT/'solarguard.sqlite3'))))
-TOKEN=os.getenv('SOLARGUARD_TOKEN','')
-DEVICE_TOKEN=os.getenv('SOLARGUARD_DEVICE_TOKEN','')
-class Handler(BaseHTTPRequestHandler):
-    def send(self,status,data,mime='application/json'):
-        body=json.dumps(data,allow_nan=False).encode() if mime=='application/json' else data
-        self.send_response(status)
-        for k,v in {'Content-Type':mime+'; charset=utf-8','Content-Length':str(len(body)),'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'"}.items():self.send_header(k,v)
-        self.end_headers();self.wfile.write(body)
-    def identity(self,device=False):
-        expected=DEVICE_TOKEN if device else TOKEN
-        if not expected or not hmac.compare_digest(self.headers.get('Authorization',''),'Bearer '+expected):
-            self.send(401,{'error':'Authentication required'});return False
-        return True
-    def receive(self):
-        try:
-            n=int(self.headers.get('Content-Length','0'))
-            if not 1<=n<=32768:raise InvalidEvent('Invalid payload size')
-            return json.loads(self.rfile.read(n))
-        except (ValueError,json.JSONDecodeError):raise InvalidEvent('Invalid JSON')
-    def do_GET(self):
-        path=urlparse(self.path).path
-        if path in ('/','/index.html','/app.js','/styles.css','/manifest.webmanifest','/sw.js'):
-            file=ROOT/'frontend'/('index.html' if path=='/' else path.lstrip('/'))
-            mime={'.html':'text/html','.js':'application/javascript','.css':'text/css','.webmanifest':'application/manifest+json'}.get(file.suffix,'text/plain')
-            return self.send(200,file.read_bytes(),mime) if file.is_file() else self.send(404,{'error':'Not found'})
-        if path=='/api/v1/sim/jobs':
-            if not self.identity(device=True):return
-            return self.send(200,store.simulation())
-        if not self.identity():return
-        if path=='/api/v1/status':return self.send(200,store.overview())
-        if path=='/api/v1/history':
-            q=parse_qs(urlparse(self.path).query)
-            try:limit=min(2000,max(1,int(q.get('limit',['200'])[0])))
-            except ValueError:return self.send(400,{'error':'Invalid limit'})
-            return self.send(200,{'events':store.recent(q.get('type',[None])[0],limit)})
-        if path=='/api/v1/export.csv':
-            s=io.StringIO();w=csv.writer(s);w.writerow(['received_at','node_id','message_type','panel_id','data_origin','payload_json'])
-            for e in reversed(store.recent(limit=2000)):w.writerow([e[k] for k in ('received_at','node_id','message_type','panel_id','origin','payload')])
-            return self.send(200,s.getvalue().encode('utf-8-sig'),'text/csv')
-        return self.send(404,{'error':'Not found'})
-    def do_POST(self):
-        path=urlparse(self.path).path
-        if not self.identity(device=path=='/api/v1/ingest'):return
-        try:
-            e=self.receive()
-            if path=='/api/v1/ingest':return self.send(200,store.ingest(e))
-            if path=='/api/v1/maintenance':return self.send(201,{'id':store.report_issue(e.get('panel_id'),e.get('description'),e.get('fault_id'))})
-            if path=='/api/v1/fault/state':
-                store.change_fault(e.get('fault_id'),e.get('state'));return self.send(200,{'updated':True})
-            if path=='/api/v1/command':return self.send(403,{'accepted':False,'reason':'HARDWARE_ACTUATION_DISABLED'})
-            return self.send(404,{'error':'Not found'})
-        except (InvalidEvent,KeyError,TypeError) as exc:return self.send(422,{'error':str(exc)})
-    def log_message(self,*args):pass
+from urllib.parse import parse_qs, urlparse
+
+from backend.core import InvalidEvent, Store
+from backend.database import SCHEMA_VERSION
+from backend.engines.quality import PANELS
+from backend.engines.reporting import build_csv, build_summary_pdf
+from backend.security import RateLimiter, has_permission, validate_image_upload
+
+ROOT = Path(__file__).resolve().parents[1]
+OPENAPI_PATH = ROOT / 'protocol' / 'openapi.json'
+API_VERSION = '0.2.0'
+MAX_JSON_BYTES = 32768
+MAX_UPLOAD_JSON_BYTES = 7 * 1024 * 1024  # accommodates base64 of 5 MB image
+
+
+def _load_env_node_tokens():
+    """Optional JSON map SOLARGUARD_NODE_TOKENS='{\"SG-PANEL\":{\"token\":\"...\",\"origin\":\"device\"}}'."""
+    raw = os.getenv('SOLARGUARD_NODE_TOKENS', '').strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def make_handler(store, operator_token, device_token, node_tokens=None, rate_limiter=None, evidence_dir=None):
+    node_tokens = node_tokens or {}
+    limiter = rate_limiter or RateLimiter(max_requests=600, window_seconds=60)
+    ev_dir = Path(evidence_dir) if evidence_dir else None
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def _client_key(self):
+            return self.client_address[0] if self.client_address else 'local'
+
+        def _check_rate(self):
+            if not limiter.allow(self._client_key()):
+                store.log_security('http.rate_limit', 'denied', actor=self._client_key(), resource=urlparse(self.path).path)
+                self.send(429, {'error': 'Rate limit exceeded'})
+                return False
+            return True
+
+        def send(self, status, data, mime='application/json', extra_headers=None):
+            body = data if isinstance(data, (bytes, bytearray)) else (
+                json.dumps(data, allow_nan=False).encode('utf-8') if mime == 'application/json' else data
+            )
+            self.send_response(status)
+            headers = {
+                'Content-Type': mime + ('; charset=utf-8' if mime not in ('application/pdf', 'application/octet-stream') else ''),
+                'Content-Length': str(len(body)),
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'X-Frame-Options': 'DENY',
+                'Referrer-Policy': 'no-referrer',
+                'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+                'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'",
+            }
+            if extra_headers:
+                headers.update(extra_headers)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _bearer(self):
+            header = self.headers.get('Authorization', '')
+            if header.startswith('Bearer '):
+                return header[7:]
+            return ''
+
+        def auth_user(self, required_permission='read'):
+            token = self._bearer()
+            if not token:
+                self.send(401, {'error': 'Authentication required'})
+                return None
+            # 1) Legacy operator token (localhost admin)
+            if operator_token and hmac.compare_digest(token, operator_token):
+                return {'user_id': 'env-operator', 'username': 'operator', 'role': 'admin'}
+            # 2) DB session token (RBAC)
+            session = store.verify_session(token)
+            if not session:
+                store.log_security('auth.bearer', 'denied', actor=self._client_key(), resource=urlparse(self.path).path)
+                self.send(401, {'error': 'Authentication required'})
+                return None
+            if not has_permission(session['role'], required_permission):
+                store.log_security('auth.rbac', 'denied', actor=session['user_id'], resource=urlparse(self.path).path, detail=required_permission)
+                self.send(403, {'error': 'Forbidden: insufficient role permission'})
+                return None
+            return session
+
+        def auth_device(self):
+            token = self._bearer()
+            if not token:
+                self.send(401, {'error': 'Authentication required'})
+                return None
+            # 1) Per-node DB credential (supports both real device & simulated)
+            cred = store.verify_device_token(token)
+            if cred:
+                return cred
+            # 2) Optional env-configured node tokens
+            for nid, cfg in node_tokens.items():
+                tok = cfg.get('token', '') if isinstance(cfg, dict) else ''
+                orig = cfg.get('origin', 'device') if isinstance(cfg, dict) else 'device'
+                if tok and hmac.compare_digest(token, tok):
+                    return {'node_id': nid, 'data_origin': orig, 'cred_id': 'env:' + nid}
+            # 3) Legacy shared simulation token — NEVER permitted for real data_origin='device'
+            if device_token and hmac.compare_digest(token, device_token):
+                return {'node_id': None, 'data_origin': 'simulated', 'cred_id': 'legacy-shared-sim'}
+            store.log_security('auth.device', 'denied', actor=self._client_key(), resource=urlparse(self.path).path)
+            self.send(401, {'error': 'Authentication required'})
+            return None
+
+        def receive(self, max_bytes=MAX_JSON_BYTES):
+            try:
+                n = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                raise InvalidEvent('Invalid Content-Length')
+            if not 1 <= n <= max_bytes:
+                raise InvalidEvent('Invalid payload size')
+            try:
+                obj = json.loads(self.rfile.read(n))
+            except (ValueError, json.JSONDecodeError):
+                raise InvalidEvent('Invalid JSON')
+            if not isinstance(obj, dict):
+                raise InvalidEvent('JSON object required')
+            return obj
+
+        def do_GET(self):
+            if not self._check_rate():
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path
+            q = parse_qs(parsed.query)
+            origin = q.get('origin', [None])[0]
+            if origin not in (None, 'device', 'simulated', 'replay', 'all'):
+                return self.send(400, {'error': 'Invalid origin filter'})
+
+            if path in ('/', '/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/sw.js'):
+                file = ROOT / 'frontend' / ('index.html' if path == '/' else path.lstrip('/'))
+                mime = {'.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json'}.get(file.suffix, 'text/plain')
+                return self.send(200, file.read_bytes(), mime) if file.is_file() else self.send(404, {'error': 'Not found'})
+
+            if path == '/api/v1/health':
+                return self.send(200, {
+                    'status': 'ok',
+                    'api_version': API_VERSION,
+                    'schema_version': SCHEMA_VERSION,
+                    'hardware_actuation_enabled': False,
+                })
+
+            if path == '/api/v1/meta':
+                return self.send(200, {
+                    'name': 'SolarGuard AI Backend',
+                    'api_version': API_VERSION,
+                    'contract_version': '0.1',
+                    'schema_version': SCHEMA_VERSION,
+                    'hardware_actuation_enabled': False,
+                    'bind_policy': 'localhost_only',
+                    'supported_origins': ['device', 'simulated', 'replay'],
+                })
+
+            if path == '/api/v1/openapi.json':
+                if OPENAPI_PATH.is_file():
+                    return self.send(200, OPENAPI_PATH.read_bytes(), 'application/json')
+                return self.send(404, {'error': 'OpenAPI specification not found'})
+
+            if path == '/api/v1/sim/jobs':
+                dev = self.auth_device()
+                if not dev:
+                    return
+                if dev.get('data_origin') != 'simulated':
+                    return self.send(403, {'error': 'Simulation endpoint requires simulation credential'})
+                return self.send(200, store.simulation())
+
+            if path == '/api/v1/events':
+                user = self.auth_user('read')
+                if not user:
+                    return
+                payload = json.dumps(store.overview(origin=origin), allow_nan=False)
+                sse = f'event: status\ndata: {payload}\n\n'.encode('utf-8')
+                self.send_response(200)
+                for k, v in {
+                    'Content-Type': 'text/event-stream; charset=utf-8',
+                    'Content-Length': str(len(sse)),
+                    'Cache-Control': 'no-cache',
+                    'X-Content-Type-Options': 'nosniff',
+                }.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(sse)
+                return
+
+            if path == '/api/v1/status':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, store.overview(origin=origin))
+
+            if path == '/api/v1/panels':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'panels': store.list_panels()})
+
+            if path == '/api/v1/devices':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'devices': store.list_devices()})
+
+            if path == '/api/v1/energy/summary':
+                if not self.auth_user('read'):
+                    return
+                bucket = q.get('bucket', ['daily'])[0]
+                if bucket not in ('hourly', 'daily', 'weekly', 'monthly'):
+                    return self.send(400, {'error': 'Invalid bucket'})
+                return self.send(200, store.energy_summary(origin=origin or 'device', bucket=bucket))
+
+            if path == '/api/v1/ai/models':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'models': store.models()})
+
+            if path == '/api/v1/ai/decisions':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'decisions': store.ai_decisions(q.get('panel_id', [None])[0])})
+
+            if path == '/api/v1/notifications':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'notifications': store.notifications(origin=origin)})
+
+            if path == '/api/v1/audit/security':
+                if not self.auth_user('audit:read'):
+                    return
+                return self.send(200, {'audit': store.security_audit()})
+
+            if path == '/api/v1/audit/faults':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'audit': store.fault_audit(q.get('fault_id', [None])[0])})
+
+            if path == '/api/v1/history':
+                if not self.auth_user('read'):
+                    return
+                try:
+                    limit = min(2000, max(1, int(q.get('limit', ['200'])[0])))
+                except ValueError:
+                    return self.send(400, {'error': 'Invalid limit'})
+                return self.send(200, {'events': store.recent(q.get('type', [None])[0], limit, origin=origin)})
+
+            if path == '/api/v1/export.csv':
+                if not self.auth_user('report:export'):
+                    return
+                return self.send(
+                    200,
+                    build_csv(store.recent(limit=2000, origin=origin)),
+                    'text/csv',
+                    extra_headers={'Content-Disposition': 'attachment; filename="solarguard-events.csv"'},
+                )
+
+            if path == '/api/v1/reports/summary.pdf':
+                if not self.auth_user('report:export'):
+                    return
+                pdf = build_summary_pdf(store.overview(origin=origin), origin_filter=origin or 'all')
+                return self.send(
+                    200,
+                    pdf,
+                    'application/pdf',
+                    extra_headers={'Content-Disposition': 'attachment; filename="solarguard-summary.pdf"'},
+                )
+
+            return self.send(404, {'error': 'Not found'})
+
+        def do_POST(self):
+            if not self._check_rate():
+                return
+            path = urlparse(self.path).path
+
+            # Device ingestion endpoint
+            if path == '/api/v1/ingest':
+                dev = self.auth_device()
+                if not dev:
+                    return
+                try:
+                    e = self.receive()
+                    return self.send(200, store.ingest(e, auth_context=dev))
+                except (InvalidEvent, KeyError, TypeError) as exc:
+                    return self.send(422, {'error': str(exc)})
+
+            # User login (unauthenticated)
+            if path == '/api/v1/auth/login':
+                try:
+                    body = self.receive()
+                    res = store.authenticate_user(body.get('username', ''), body.get('password', ''))
+                    if not res:
+                        return self.send(401, {'error': 'Invalid credentials'})
+                    return self.send(200, res)
+                except InvalidEvent as exc:
+                    return self.send(422, {'error': str(exc)})
+
+            if path == '/api/v1/auth/logout':
+                revoked = store.revoke_session(self._bearer())
+                return self.send(200, {'revoked': revoked})
+
+            # Hard-blocked actuation endpoint (always 403 for authenticated callers)
+            if path == '/api/v1/command':
+                user = self.auth_user('read')
+                if not user:
+                    return
+                store.log_security('command.actuation', 'denied', actor=user['user_id'], resource='/api/v1/command', detail='HARDWARE_ACTUATION_DISABLED')
+                return self.send(403, {'accepted': False, 'reason': 'HARDWARE_ACTUATION_DISABLED'})
+
+            # Permission-mapped operator endpoints
+            perm_map = {
+                '/api/v1/maintenance': 'maintenance:create',
+                '/api/v1/fault/state': 'fault:state',
+                '/api/v1/notifications/ack': 'notification:ack',
+                '/api/v1/ai/fuse': 'ai:fuse',
+                '/api/v1/evidence/upload': 'evidence:upload',
+                '/api/v1/users': 'user:manage',
+                '/api/v1/devices/enroll': 'device:manage',
+                '/api/v1/devices/rotate': 'device:manage',
+                '/api/v1/devices/revoke': 'device:manage',
+            }
+            if path not in perm_map:
+                if not self.auth_user('read'):
+                    return
+                return self.send(404, {'error': 'Not found'})
+
+            user = self.auth_user(perm_map[path])
+            if not user:
+                return
+            try:
+                max_b = MAX_UPLOAD_JSON_BYTES if path == '/api/v1/evidence/upload' else MAX_JSON_BYTES
+                body = self.receive(max_bytes=max_b)
+                if path == '/api/v1/maintenance':
+                    mid = store.report_issue(body.get('panel_id'), body.get('description'), body.get('fault_id'), actor=user['user_id'])
+                    return self.send(201, {'id': mid})
+                if path == '/api/v1/fault/state':
+                    store.change_fault(body.get('fault_id'), body.get('state'), actor=user['user_id'], reason=body.get('reason', ''))
+                    return self.send(200, {'updated': True})
+                if path == '/api/v1/notifications/ack':
+                    ok = store.ack_notification(body.get('id'), actor=user['user_id'])
+                    return self.send(200, {'acknowledged': ok})
+                if path == '/api/v1/ai/fuse':
+                    res = store.run_fusion(body.get('panel_id'), origin=body.get('origin', 'simulated'), event_id=body.get('event_id'), vision_event=body.get('vision_event'))
+                    return self.send(200, res)
+                if path == '/api/v1/evidence/upload':
+                    panel_id = body.get('panel_id')
+                    if panel_id not in PANELS:
+                        raise InvalidEvent('Invalid or missing panel_id')
+                    origin_val = body.get('data_origin', 'device')
+                    if origin_val not in ('device', 'simulated', 'replay'):
+                        raise InvalidEvent('Invalid data_origin')
+                    raw_b64 = body.get('data_base64', '')
+                    raw = base64.b64decode(raw_b64, validate=True)
+                    meta = validate_image_upload(raw, filename=body.get('filename', 'capture.png'))
+                    if ev_dir:
+                        ev_dir.mkdir(parents=True, exist_ok=True)
+                        dest = (ev_dir / meta['storage_key']).resolve()
+                        if dest.parent != ev_dir.resolve():
+                            raise InvalidEvent('Invalid storage path')
+                        dest.write_bytes(raw)
+                    rec = store.record_evidence(
+                        panel_id=panel_id,
+                        meta=meta,
+                        event_id=body.get('event_id'),
+                        roi_id=body.get('roi_id'),
+                        quality='unknown',
+                        vision_class='unknown',
+                        data_origin=origin_val,
+                    )
+                    return self.send(201, rec)
+                if path == '/api/v1/users':
+                    return self.send(201, store.create_user(body.get('username'), body.get('password'), body.get('role', 'viewer'), actor=user['user_id']))
+                if path == '/api/v1/devices/enroll':
+                    return self.send(201, store.enroll_device(
+                        body.get('node_id'),
+                        data_origin=body.get('data_origin', 'device'),
+                        device_class=body.get('device_class', 'esp32'),
+                        capabilities=body.get('capabilities'),
+                        firmware_rev=body.get('firmware_rev'),
+                        config_rev=body.get('config_rev'),
+                        actor=user['user_id'],
+                    ))
+                if path == '/api/v1/devices/rotate':
+                    return self.send(200, store.rotate_device_credential(body.get('node_id'), actor=user['user_id']))
+                if path == '/api/v1/devices/revoke':
+                    return self.send(200, {'revoked': store.revoke_device_credential(body.get('cred_id'), actor=user['user_id'])})
+            except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
+                return self.send(422, {'error': str(exc)})
+
+        def log_message(self, format, *args):
+            # Intentionally silent by default to avoid leaking tokens/query strings to stdout.
+            pass
+
+    return Handler
+
+
+def create_server(host='127.0.0.1', port=8765, db_path=None, operator_token=None, device_token=None,
+                  node_tokens=None, evidence_dir=None):
+    """Factory that avoids import-time DB creation side effects."""
+    if host not in ('localhost', '127.0.0.1', '::1'):
+        raise ValueError('Nonlocal network bind prohibited')
+    db = Path(db_path or os.environ.get('SOLARGUARD_DB', str(ROOT / 'solarguard.sqlite3')))
+    store = Store(db)
+    op_tok = operator_token if operator_token is not None else os.getenv('SOLARGUARD_TOKEN', '')
+    dev_tok = device_token if device_token is not None else os.getenv('SOLARGUARD_DEVICE_TOKEN', '')
+    nt = node_tokens if node_tokens is not None else _load_env_node_tokens()
+    ev = evidence_dir or os.getenv('SOLARGUARD_EVIDENCE_DIR')
+    handler = make_handler(store, op_tok, dev_tok, node_tokens=nt, evidence_dir=ev)
+    server = ThreadingHTTPServer((host, port), handler)
+    server.store = store
+    return server
+
+
 def main():
-    host=os.getenv('SOLARGUARD_BIND','127.0.0.1')
-    if host not in ('localhost','127.0.0.1','::1'):raise SystemExit('Nonlocal network bind prohibited')
-    if not TOKEN or not DEVICE_TOKEN or TOKEN==DEVICE_TOKEN:raise SystemExit('Set distinct SOLARGUARD_TOKEN and SOLARGUARD_DEVICE_TOKEN')
-    port=int(os.getenv('SOLARGUARD_PORT','8765'))
-    print(f'Local SolarGuard dashboard: http://{host}:{port}',flush=True)
-    ThreadingHTTPServer((host,port),Handler).serve_forever()
-if __name__=='__main__':main()
+    host = os.getenv('SOLARGUARD_BIND', '127.0.0.1')
+    if host not in ('localhost', '127.0.0.1', '::1'):
+        raise SystemExit('Nonlocal network bind prohibited')
+    op_tok = os.getenv('SOLARGUARD_TOKEN', '')
+    dev_tok = os.getenv('SOLARGUARD_DEVICE_TOKEN', '')
+    if not op_tok or not dev_tok or op_tok == dev_tok:
+        raise SystemExit('Set distinct SOLARGUARD_TOKEN and SOLARGUARD_DEVICE_TOKEN')
+    port = int(os.getenv('SOLARGUARD_PORT', '8765'))
+    server = create_server(host=host, port=port, operator_token=op_tok, device_token=dev_tok)
+    print(f'Local SolarGuard dashboard: http://{host}:{port}', flush=True)
+    server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()
