@@ -1,0 +1,1 @@
+"""SolarGuard local gateway backend."""
