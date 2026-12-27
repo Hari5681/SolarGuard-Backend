@@ -28,3 +28,6 @@ Keep `data_origin=device` for measured telemetry; ensure real node identity and 
 
 ## Next software milestone
 Implement authenticated stateful command/ACK test harness with a strict disabled-by-default dispatch policy, real fixed-camera quality/ROI adapter, persistent sensor-fault hysteresis, and repeatable mock closed-loop recovery scenarios. Update all 3 workstreams when making breaking contract changes.
+
+## Backend-first increment — 2026-12-27
+The draft software branch now adds persistent **simulation-only** closed-loop jobs, a fixture runner and regression tests. See `CLIENT_DEVELOPMENT.md` for exact client-facing API and local Codex setup. The six HTTP scenarios passed; unit test suite grew from 7 to 18 passing tests. The previous "explicitly incomplete" items remain incomplete for real hardware. The automatic job queue, matched ACK, audit and normalized comparison are implemented only for synthetic fixtures; actual camera inference and physical actuation remain disabled. Web and mobile work are deliberately deferred until backend review.

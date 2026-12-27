@@ -23,3 +23,6 @@ Security limitations: localhost bearer-token demo is not production authenticati
 Emergency stop must be independent of web/AI/network, and uncertain vision never issues cleaning. Critical alarms trigger independently of count; warning escalation candidate is >3 *unique unresolved warning faults*, not repeated samples. Ack is not resolution.
 
 PWA caches only static shell. Lost gateway = OFFLINE, never pretend old data is live.
+
+## Backend closed-loop fixture extension
+Optional `sim_run_id` (SIM- prefix) isolates repeat runs. Only simulated, synced fixture messages can result in a synthetic job. `config_rev=SIM-LAYOUT-1`, synthetic load/calibration/ROI and evidence identities tie verification to the requested panel. Producer/type binding applies to existing types; fixture events also check clock age and out-of-order sequence per boot. Job acknowledgement uses job_id, panel_id, status, interlock_status; status/result messages reference the same job ID, with separate cleaning and dock outcomes. GET /api/v1/sim/jobs (device bearer) exposes queue projections and audit; operator GET /api/v1/status exposes the same simulation state for display. This does not change the canonical hardware transport or approve a new real message schema. See CLIENT_DEVELOPMENT.md for policy and explicit limitations.

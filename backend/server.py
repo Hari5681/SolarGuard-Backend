@@ -35,6 +35,9 @@ class Handler(BaseHTTPRequestHandler):
             file=ROOT/'frontend'/('index.html' if path=='/' else path.lstrip('/'))
             mime={'.html':'text/html','.js':'application/javascript','.css':'text/css','.webmanifest':'application/manifest+json'}.get(file.suffix,'text/plain')
             return self.send(200,file.read_bytes(),mime) if file.is_file() else self.send(404,{'error':'Not found'})
+        if path=='/api/v1/sim/jobs':
+            if not self.identity(device=True):return
+            return self.send(200,store.simulation())
         if not self.identity():return
         if path=='/api/v1/status':return self.send(200,store.overview())
         if path=='/api/v1/history':
