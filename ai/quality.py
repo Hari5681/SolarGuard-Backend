@@ -15,34 +15,55 @@ class DecoderUnavailableError(RuntimeError):
 def decode_image_safely(data):
     """Fully decode image bytes with a maintained decoder & resource limits (E0.6).
 
-    Never trusts headers alone: fails safely with DecoderUnavailableError when neither
-    Pillow nor OpenCV is installed.
+    - Invalid/corrupted/bomb images raise ValueError (HTTP 422).
+    - Missing decoder (neither Pillow nor OpenCV installed) raises DecoderUnavailableError (HTTP 503).
     """
     # Validate container dimensions first to reject obvious bombs early
     width, height, mime = parse_image_dimensions(data)
+    pillow_available = False
     try:
         from PIL import Image
         import io
-        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-        with Image.open(io.BytesIO(data)) as img:
-            img.load()
-            actual_w, actual_h = img.size
-            if actual_w != width or actual_h != height:
-                raise ValueError('Image header and decoded dimensions mismatch')
-            return {'width': actual_w, 'height': actual_h, 'mime_type': mime, 'decoder': 'pillow'}
+        pillow_available = True
     except ImportError:
-        pass
+        Image = None
+        io = None
+
+    if pillow_available:
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                img.load()
+                actual_w, actual_h = img.size
+        except Exception as exc:
+            raise ValueError(f'Invalid or corrupted image bytes: {type(exc).__name__}') from exc
+        if actual_w != width or actual_h != height:
+            raise ValueError('Image header and decoded dimensions mismatch')
+        return {'width': actual_w, 'height': actual_h, 'mime_type': mime, 'decoder': 'pillow'}
+
+    cv_available = False
     try:
         import cv2
         import numpy as np
-        arr = np.frombuffer(data, dtype=np.uint8)
-        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        cv_available = True
+    except ImportError:
+        cv2 = None
+        np = None
+
+    if cv_available:
+        try:
+            arr = np.frombuffer(data, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception as exc:
+            raise ValueError(f'Invalid or corrupted image bytes: {type(exc).__name__}') from exc
         if frame is None:
             raise ValueError('OpenCV failed to decode image bytes')
         actual_h, actual_w = frame.shape[:2]
+        if actual_w != width or actual_h != height:
+            raise ValueError('Image header and decoded dimensions mismatch')
         return {'width': actual_w, 'height': actual_h, 'mime_type': mime, 'decoder': 'opencv'}
-    except ImportError:
-        raise DecoderUnavailableError('IMAGE_DECODER_UNAVAILABLE')
+
+    raise DecoderUnavailableError('IMAGE_DECODER_UNAVAILABLE')
 
 
 def parse_image_dimensions(data):

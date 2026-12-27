@@ -547,7 +547,7 @@ class Store:
             return dict(row), False, f'EVIDENCE_QUALITY_{str(row["quality"]).upper()}'
         if not row['storage_key'] or not isinstance(row['sha256'], str) or len(row['sha256']) != 64:
             return dict(row), False, 'EVIDENCE_METADATA_INCOMPLETE'
-        if self.evidence_dir is not None or require_persisted_file:
+        if origin == 'device' or self.evidence_dir is not None or require_persisted_file:
             if self.evidence_dir is None:
                 return dict(row), False, 'EVIDENCE_FILE_MISSING'
             fpath = (self.evidence_dir / row['storage_key']).resolve()

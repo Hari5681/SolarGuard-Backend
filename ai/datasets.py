@@ -24,6 +24,7 @@ def validate_manifest(manifest, base_dir=None):
     hash_mismatches = []
     class_counts = Counter()
     sessions_to_splits = defaultdict(set)
+    scenes_to_splits = defaultdict(set)
     base = Path(base_dir).resolve() if base_dir else None
 
     for idx, item in enumerate(items):
@@ -57,11 +58,17 @@ def validate_manifest(manifest, base_dir=None):
                 if actual.lower() != sha.lower():
                     hash_mismatches.append({'index': idx, 'expected': sha, 'actual': actual})
         if split in ('train', 'val', 'test') and session:
-            sessions_to_splits[f'{session}::{scene}'].add(split)
+            sessions_to_splits[session].add(split)
+            if scene:
+                scenes_to_splits[scene].add(split)
 
     leakage = [
-        {'group': grp, 'splits': sorted(sp)}
+        {'kind': 'session_id', 'group': grp, 'splits': sorted(sp)}
         for grp, sp in sorted(sessions_to_splits.items())
+        if len(sp) > 1
+    ] + [
+        {'kind': 'scene_id', 'group': grp, 'splits': sorted(sp)}
+        for grp, sp in sorted(scenes_to_splits.items())
         if len(sp) > 1
     ]
     return {
@@ -82,11 +89,31 @@ def validate_manifest(manifest, base_dir=None):
 
 
 def group_split_items(items, seed=42, train_ratio=0.7, val_ratio=0.15):
-    """Assign train/val/test strictly by (session_id, scene_id); requires >= 3 distinct groups (E0.5)."""
-    groups = defaultdict(list)
+    """Assign train/val/test by connected components of (session_id, scene_id) to stop all leakage."""
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    tagged = []
     for item in items:
-        key = (item.get('session_id', 'unknown'), item.get('scene_id', item.get('session_id', 'unknown')))
-        groups[key].append(dict(item))
+        sess = f"sess:{item.get('session_id', 'unknown')}"
+        scene = f"scene:{item.get('scene_id', item.get('session_id', 'unknown'))}"
+        union(sess, scene)
+        tagged.append((sess, dict(item)))
+
+    groups = defaultdict(list)
+    for sess, copy in tagged:
+        groups[find(sess)].append(copy)
     keys = sorted(groups.keys())
     n = len(keys)
     if n < 3:

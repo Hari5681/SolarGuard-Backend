@@ -83,3 +83,10 @@ Implemented Stage C (DB schema `PRAGMA user_version = 5`, adding `sim_benchmarks
 - **E1–E5 hardening:** `ai/baseline_cv.py` (classical RGB centroid baseline + safe SHA-256 JSON artifact loader, no pickle), login-specific rate limit (`429`), socket timeout (`10s`), optional CORS allowlist, `GET /api/v1/auth/me`, `GET /api/v1/evidence/<id>/image`, continuous `GET /api/v1/events/stream` SSE, per-run simulation locking + `stop` action, bounded benchmark budgets (`422`), and history pagination (`offset`, `since`, `until`).
 - **E6–E7 docs & ops:** `.env.example`, `STOP_WINDOWS.bat`, `docs/DEPLOYMENT_SECURITY.md`, `docs/ESP32_PROTOCOL_v1.md`, `docs/WEB_AND_MOBILE_INTEGRATION.md`, `docs/BACKUP_AND_RECOVERY.md`, updated `README.md` and `protocol/openapi.json`.
 - Hardware actuation remains hard-disabled (`403 HARDWARE_ACTUATION_DISABLED`). No trained vision model or TLS LAN deployment claimed.
+
+## SolarGuard Backend v0.3 — Final Release Patch (2026-12-27, branch `feature/v0.3-stage-a-isolation-correctness`)
+- Fixed Pillow/OpenCV decode exception handling in `ai/quality.py`: corrupt/invalid images raise `ValueError` (`422`), missing decoder raises `DecoderUnavailableError` (`503`), valid images upload (`201`) and retrieve (`200`) cleanly.
+- Enforced persisted, SHA-256-verified image bytes for ALL `data_origin='device'` trusted evidence even when `evidence_dir=None`.
+- Strengthened `ai/datasets.py` to detect leakage independently on both `session_id` and `scene_id`, and split via connected components (`union-find`).
+- Expanded `.github/workflows/ci.yml` to run both `test-stdlib` (dependency-free) and `test-with-pillow` (real image decode/upload/retrieve/422) jobs.
+- Verified `.env.example` contains placeholder values only; no real secrets or private datasets committed. Physical actuation remains hard-disabled (`403 HARDWARE_ACTUATION_DISABLED`).

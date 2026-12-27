@@ -14,7 +14,9 @@ class StageARegressionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp.name) / 'stage_a.sqlite3'
-        self.store = Store(self.db_path)
+        self.ev_dir = Path(self.temp.name) / 'evidence'
+        self.ev_dir.mkdir()
+        self.store = Store(self.db_path, evidence_dir=self.ev_dir)
 
     def tearDown(self):
         self.store.connection.close()
@@ -73,9 +75,13 @@ class StageARegressionTests(unittest.TestCase):
         self.assertIn('UNTRUSTED_INLINE_VISION', inline_res['decision']['reason_codes'])
 
         # 2b) Stored evidence without human review or evaluated model is untrusted
+        import hashlib
+        img_bytes = b'stage-a-sample-image'
+        img_sha = hashlib.sha256(img_bytes).hexdigest()
+        (self.ev_dir / 'k1.png').write_bytes(img_bytes)
         ev = self.store.record_evidence(
             'SG-P02',
-            {'storage_key': 'k1.png', 'sha256': 'a' * 64, 'mime_type': 'image/png', 'size_bytes': 12},
+            {'storage_key': 'k1.png', 'sha256': img_sha, 'mime_type': 'image/png', 'size_bytes': len(img_bytes)},
             event_id='EVT-1',
             roi_id='SG-P02-ROI',
             quality='valid',

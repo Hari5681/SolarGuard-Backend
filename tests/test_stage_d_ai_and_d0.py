@@ -129,7 +129,7 @@ class StageDD0AndAITests(unittest.TestCase):
         res = validate_manifest({'dataset_version': 'ds-v0.1', 'items': items})
         self.assertFalse(res['valid'])
         self.assertEqual(len(res['duplicates']), 1)
-        self.assertEqual(len(res['split_leakage']), 1)
+        self.assertGreaterEqual(len(res['split_leakage']), 2)
         self.assertEqual(res['class_balance']['visible_debris'], 1)
 
         clean_items = [

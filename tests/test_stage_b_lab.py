@@ -57,9 +57,16 @@ class StageBReviewAndLabTests(unittest.TestCase):
         r3 = self.store.run_fusion('SG-P02', origin='device', event_id='EVT-R', evidence_id=ev_roi['evidence_id'], expected_config_rev='CFG-1')
         self.assertEqual(r3['decision']['reason_codes'], ['EVIDENCE_ROI_MISMATCH'])
 
-        # Stale evidence rejected
+        # Stale evidence rejected (persist file bytes so freshness check is actually reached!)
+        import hashlib
+        ev_dir = Path(self.temp.name) / 'ev_b'
+        ev_dir.mkdir(exist_ok=True)
+        self.store.evidence_dir = ev_dir
+        raw_s = b'stage-b-stale-sample'
+        sha_s = hashlib.sha256(raw_s).hexdigest()
+        (ev_dir / 's.png').write_bytes(raw_s)
         ev_stale = self.store.record_evidence(
-            'SG-P02', {'storage_key': 's.png', 'sha256': 'e' * 64, 'mime_type': 'image/png', 'size_bytes': 10},
+            'SG-P02', {'storage_key': 's.png', 'sha256': sha_s, 'mime_type': 'image/png', 'size_bytes': len(raw_s)},
             event_id='EVT-S', roi_id='SG-P02-ROI', quality='valid', vision_class='visible_soiling', data_origin='device', config_rev='CFG-1',
         )
         self.store.review_evidence(ev_stale['evidence_id'], 'visible_soiling', 'valid', reviewer='tech')
