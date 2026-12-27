@@ -109,8 +109,10 @@ class StageEReleaseTests(unittest.TestCase):
 
     # E0.6: Full decoder fails safely when Pillow/OpenCV unavailable
     def test_e0_decoder_unavailable_fails_safely(self):
-        with self.assertRaises(DecoderUnavailableError):
-            decode_image_safely(_make_png(64, 64))
+        from unittest import mock
+        with mock.patch.dict('sys.modules', {'PIL': None, 'cv2': None, 'numpy': None}):
+            with self.assertRaises(DecoderUnavailableError):
+                decode_image_safely(_make_png(64, 64))
 
     # E0.7: Evidence trust verifies persisted image bytes & SHA-256 hash
     def test_e0_evidence_requires_persisted_verified_file(self):
