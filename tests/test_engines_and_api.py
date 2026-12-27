@@ -168,11 +168,10 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(self._req('/api/v1/maintenance', token=v_tok, data={'panel_id': 'SG-P01', 'description': 'blocked'})[0], 403)
         self.assertEqual(self._req('/api/v1/audit/security', token=v_tok)[0], 403)
 
-        # Evidence upload validation
-        png_b64 = base64.b64encode(b'\x89PNG\r\n\x1a\n' + b'\x00' * 12).decode('ascii')
+        # E0.6: Without decoder -> 503; with decoder, header-only truncated PNG -> 422
+        png_b64 = base64.b64encode(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00@\x00\x00\x00@\x08\x02\x00\x00\x00').decode('ascii')
         code, _, body = self._req('/api/v1/evidence/upload', token=self.op_tok, data={'panel_id': 'SG-P01', 'filename': 'test.png', 'data_base64': png_b64})
-        self.assertEqual(code, 201)
-        self.assertTrue(json.loads(body)['evidence_id'].startswith('EVID-'))
+        self.assertIn(code, (422, 503))
 
         # Fusion, PDF, CSV, energy, SSE
         code, _, body = self._req('/api/v1/ai/fuse', token=self.op_tok, data={'panel_id': 'SG-P02', 'origin': 'simulated'})

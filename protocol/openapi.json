@@ -52,6 +52,9 @@
         }
       }
     },
+    "/api/v1/auth/me": {
+      "get": { "summary": "Return currently authenticated user identity and role", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Current user profile" }, "401": { "description": "Unauthenticated" } } }
+    },
     "/api/v1/auth/logout": {
       "post": {
         "summary": "Revoke active bearer session token",
@@ -132,6 +135,13 @@
         "responses": { "200": { "description": "text/event-stream payload" } }
       }
     },
+    "/api/v1/events/stream": {
+      "get": {
+        "summary": "Continuous authenticated Server-Sent Events (SSE) stream (bounded interval/max_events)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Streaming text/event-stream" } }
+      }
+    },
     "/api/v1/history": {
       "get": {
         "summary": "Bounded event history with optional type, origin, and limit filtering",
@@ -149,6 +159,27 @@
         ],
         "responses": { "200": { "description": "Energy summary" } }
       }
+    },
+    "/api/v1/ai/classes": {
+      "get": { "summary": "Canonical visual classification labels", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "6 class labels" } } }
+    },
+    "/api/v1/ai/roi-config": {
+      "get": { "summary": "SG-P01..SG-P03 ROI config and camera calibration status", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "ROI configuration" } } }
+    },
+    "/api/v1/ai/candidates": {
+      "get": { "summary": "Lightweight CPU CV model architecture comparison", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Candidate architectures" } } }
+    },
+    "/api/v1/ai/dataset/validate": {
+      "post": { "summary": "Validate dataset manifest, duplicates, class balance and session leakage", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Validation report" } } }
+    },
+    "/api/v1/ai/evaluate": {
+      "post": { "summary": "Evaluate predictions (confusion matrix, precision/recall/F1, false-clean & abstention)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Evaluation report" } } }
+    },
+    "/api/v1/ai/infer": {
+      "post": { "summary": "Inference entry point (returns NO_TRAINED_VISION_MODEL_INSTALLED until verified model exists)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Abstention or prediction" } } }
+    },
+    "/api/v1/evidence": {
+      "get": { "summary": "List stored camera evidence metadata (RBAC read)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Evidence metadata list" } } }
     },
     "/api/v1/ai/models": {
       "get": {
@@ -169,6 +200,19 @@
         "summary": "Run explainable multimodal evidence fusion for a panel (never authorizes physical actuation)",
         "security": [{ "bearerAuth": [] }],
         "responses": { "200": { "description": "Fusion diagnostics, common-cause check, and persisted decision" } }
+      }
+    },
+    "/api/v1/evidence/{evidence_id}/image": {
+      "get": { "summary": "Retrieve persisted image bytes for stored evidence (RBAC read, path-traversal guarded)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Image bytes" }, "404": { "description": "Not found" } } }
+    },
+    "/api/v1/evidence/review": {
+      "post": {
+        "summary": "Explicitly record a human inspection label on a stored evidence item",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Updated evidence record with reviewed_by and reviewed_at" },
+          "422": { "description": "Invalid class, quality, or missing evidence_id" }
+        }
       }
     },
     "/api/v1/evidence/upload": {
@@ -224,6 +268,65 @@
         "summary": "Acknowledge notification (does not resolve underlying fault)",
         "security": [{ "bearerAuth": [] }],
         "responses": { "200": { "description": "Acknowledgement result" } }
+      }
+    },
+    "/api/v1/simulation/benchmarks": {
+      "get": {
+        "summary": "List persisted 4-policy synthetic benchmark runs",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Benchmark list" } }
+      },
+      "post": {
+        "summary": "Run paired 4-policy synthetic benchmark (admin/operator)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "201": { "description": "Benchmark report with aggregates and rows" } }
+      }
+    },
+    "/api/v1/simulation/benchmarks/{bench_id}": {
+      "get": {
+        "summary": "Get full JSON report for a benchmark run",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Benchmark JSON report" }, "404": { "description": "Not found" } }
+      }
+    },
+    "/api/v1/simulation/benchmarks/{bench_id}/export.csv": {
+      "get": {
+        "summary": "Export formula-safe CSV for a benchmark run",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "text/csv attachment" } }
+      }
+    },
+    "/api/v1/simulation/scenarios": {
+      "get": {
+        "summary": "List deterministic simulation laboratory scenario manifests",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Scenario manifests" } }
+      }
+    },
+    "/api/v1/simulation/runs": {
+      "get": {
+        "summary": "List persisted simulation laboratory runs",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Simulation runs" } }
+      },
+      "post": {
+        "summary": "Create and optionally execute a seeded simulation scenario run (admin/operator)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "201": { "description": "Simulation run summary" }, "403": { "description": "simulation:manage permission required" } }
+      }
+    },
+    "/api/v1/simulation/runs/{run_id}": {
+      "get": {
+        "summary": "Fetch simulation run status, checkpoint, and results (excludes hidden ground truth)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Run details" }, "404": { "description": "Not found" } }
+      }
+    },
+    "/api/v1/simulation/runs/{run_id}/control": {
+      "post": {
+        "summary": "Control simulation run lifecycle (pause, resume, reset, step)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Updated run summary" }, "422": { "description": "Invalid action" } }
       }
     },
     "/api/v1/sim/jobs": {

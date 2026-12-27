@@ -11,8 +11,11 @@ class GatewayTests(unittest.TestCase):
         self.store.connection.close();self.temp.cleanup()
     def test_three_panel_replay(self):
         for event in frames(count=3): self.store.ingest(event)
-        self.assertTrue(all(self.store.overview()['panels'].values()))
-        self.assertTrue(self.store.overview()['simulation_present'])
+        # Default overview() is strictly real-device; simulated data requires explicit origin='simulated'
+        self.assertFalse(any(self.store.overview()['panels'].values()))
+        sim_ov = self.store.overview(origin='simulated')
+        self.assertTrue(all(sim_ov['panels'].values()))
+        self.assertTrue(sim_ov['simulation_present'])
     def test_idempotency(self):
         event=next(frames(count=1))
         self.assertTrue(self.store.ingest(event)['accepted'])

@@ -28,7 +28,7 @@ class SecurityAndDatabaseTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_schema_v2_and_backup_and_prune(self):
-        self.assertEqual(self.store.schema_version, 2)
+        self.assertEqual(self.store.schema_version, 5)
         tables = {
             r[0] for r in self.store.connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -44,7 +44,7 @@ class SecurityAndDatabaseTests(unittest.TestCase):
         self.assertTrue(backup_path.is_file())
         check = sqlite3.connect(str(backup_path))
         try:
-            self.assertEqual(check.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(check.execute('PRAGMA user_version').fetchone()[0], 5)
         finally:
             check.close()
 
@@ -146,9 +146,10 @@ class SecurityAndDatabaseTests(unittest.TestCase):
         self.assertEqual(csv_safe('=CMD|calc'), "'=CMD|calc")
         self.assertEqual(csv_safe('normal'), 'normal')
 
-        valid_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 16
+        valid_png = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00@\x00\x00\x00@\x08\x02\x00\x00\x00'
         meta = validate_image_upload(valid_png, filename='../../evil.png')
         self.assertEqual(meta['mime_type'], 'image/png')
+        self.assertEqual((meta['width'], meta['height']), (64, 64))
         self.assertNotIn('..', meta['storage_key'])
         with self.assertRaises(ValueError):
             validate_image_upload(b'not-an-image', filename='bad.txt')

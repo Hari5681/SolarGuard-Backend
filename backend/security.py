@@ -18,10 +18,11 @@ ROLE_PERMISSIONS = {
     'admin': {
         'read', 'maintenance:create', 'fault:state', 'ai:fuse', 'evidence:upload',
         'notification:ack', 'report:export', 'user:manage', 'device:manage', 'audit:read',
+        'simulation:manage',
     },
     'operator': {
         'read', 'maintenance:create', 'fault:state', 'ai:fuse', 'evidence:upload',
-        'notification:ack', 'report:export',
+        'notification:ack', 'report:export', 'simulation:manage',
     },
     'technician': {
         'read', 'maintenance:create', 'fault:state', 'evidence:upload', 'notification:ack', 'report:export',
@@ -29,8 +30,12 @@ ROLE_PERMISSIONS = {
     'viewer': {'read', 'report:export'},
 }
 
+from pathlib import Path
+from ai.quality import DecoderUnavailableError, decode_image_safely, parse_image_dimensions
+
 SAFE_FILENAME_RE = re.compile(r'[^A-Za-z0-9._-]')
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB hard cap for uploaded images
+FORBIDDEN_MODEL_EXTS = ('.pkl', '.pickle', '.joblib', '.dill', '.marshal')
 PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 JPEG_MAGIC = b'\xff\xd8\xff'
 
@@ -86,18 +91,18 @@ def csv_safe(value):
     return text
 
 
-def validate_image_upload(data, filename='upload.bin', max_bytes=MAX_IMAGE_BYTES):
-    """Validate uploaded image bytes by magic header, size cap, and sanitize filename."""
+def validate_image_upload(data, filename='upload.bin', max_bytes=MAX_IMAGE_BYTES, require_decoder=False):
+    """Validate uploaded image bytes by magic header, dimensions, pixel cap, size cap & optional full decode."""
     if not isinstance(data, (bytes, bytearray)) or len(data) == 0:
         raise ValueError('Empty image upload')
     if len(data) > max_bytes:
         raise ValueError(f'Image exceeds maximum allowed size ({max_bytes} bytes)')
-    if data[:8] == PNG_MAGIC:
-        mime, ext = 'image/png', '.png'
-    elif data[:3] == JPEG_MAGIC:
-        mime, ext = 'image/jpeg', '.jpg'
+    if require_decoder:
+        decoded = decode_image_safely(data)
+        width, height, mime = decoded['width'], decoded['height'], decoded['mime_type']
     else:
-        raise ValueError('Unsupported image format (only PNG and JPEG allowed)')
+        width, height, mime = parse_image_dimensions(data)
+    ext = '.png' if mime == 'image/png' else '.jpg'
     clean_stem = SAFE_FILENAME_RE.sub('_', (filename or 'image').rsplit('/', 1)[-1].rsplit('\\', 1)[-1])[:40]
     digest = hashlib.sha256(data).hexdigest()
     storage_key = f'{digest[:16]}_{clean_stem}'
@@ -106,9 +111,24 @@ def validate_image_upload(data, filename='upload.bin', max_bytes=MAX_IMAGE_BYTES
     return {
         'mime_type': mime,
         'size_bytes': len(data),
+        'width': width,
+        'height': height,
         'sha256': digest,
         'storage_key': storage_key,
     }
+
+
+def verify_artifact_sha256(artifact_path, expected_sha256):
+    """Verify model artifact integrity and forbid unsafe pickle-based deserialization."""
+    p = Path(artifact_path)
+    if p.suffix.lower() in FORBIDDEN_MODEL_EXTS:
+        raise ValueError(f'Unsafe model artifact format rejected: {p.suffix}')
+    if not p.is_file():
+        raise ValueError('Model artifact not found')
+    actual = hashlib.sha256(p.read_bytes()).hexdigest()
+    if not isinstance(expected_sha256, str) or not hmac.compare_digest(actual.lower(), expected_sha256.lower()):
+        raise ValueError('Model artifact SHA-256 verification failed')
+    return {'verified': True, 'sha256': actual, 'filename': p.name}
 
 
 class RateLimiter:

@@ -34,4 +34,13 @@ python -m compileall -q backend simulator tests
 python -m unittest discover -s tests -v
 python -m tests.smoke_http
 ```
+- `STOP_WINDOWS.bat` — Stop local `backend.server` process.
+- `.env.example` — Environment configuration template (never commit `.env`).
+- `docs/DEPLOYMENT_SECURITY.md` — Localhost default + TLS reverse-proxy design for future LAN/mobile use.
+- `docs/ESP32_PROTOCOL_v1.md` — Frozen ESP32 telemetry contract & synthetic example.
+- `docs/WEB_AND_MOBILE_INTEGRATION.md` — Integration guide for `SolarGuard-Web` & `SolarGuard-Mobile`.
+- `docs/BACKUP_AND_RECOVERY.md` — Clean DB init, online backup, restore, and retention.
+- `docs/AI_PIPELINE.md` — Modular AI pipeline (`ai/`), dataset guide, and honest no-model status.
+- `docs/BENCHMARK_METHODOLOGY.md` — Synthetic 4-policy benchmark v2.0 results & caveats.
+
 Do **not** commit `.env`, tokens, SQLite databases, or private images. Keep bound to localhost until TLS and network security are reviewed.
