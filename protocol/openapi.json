@@ -150,6 +150,27 @@
         "responses": { "200": { "description": "Energy summary" } }
       }
     },
+    "/api/v1/ai/classes": {
+      "get": { "summary": "Canonical visual classification labels", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "6 class labels" } } }
+    },
+    "/api/v1/ai/roi-config": {
+      "get": { "summary": "SG-P01..SG-P03 ROI config and camera calibration status", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "ROI configuration" } } }
+    },
+    "/api/v1/ai/candidates": {
+      "get": { "summary": "Lightweight CPU CV model architecture comparison", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Candidate architectures" } } }
+    },
+    "/api/v1/ai/dataset/validate": {
+      "post": { "summary": "Validate dataset manifest, duplicates, class balance and session leakage", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Validation report" } } }
+    },
+    "/api/v1/ai/evaluate": {
+      "post": { "summary": "Evaluate predictions (confusion matrix, precision/recall/F1, false-clean & abstention)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Evaluation report" } } }
+    },
+    "/api/v1/ai/infer": {
+      "post": { "summary": "Inference entry point (returns NO_TRAINED_VISION_MODEL_INSTALLED until verified model exists)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Abstention or prediction" } } }
+    },
+    "/api/v1/evidence": {
+      "get": { "summary": "List stored camera evidence metadata (RBAC read)", "security": [{ "bearerAuth": [] }], "responses": { "200": { "description": "Evidence metadata list" } } }
+    },
     "/api/v1/ai/models": {
       "get": {
         "summary": "Registered AI models and honest evaluation status",

@@ -13,6 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from ai import VISION_CLASSES
+from ai.capture import get_roi_config
+from ai.datasets import validate_manifest
+from ai.evaluation import evaluate_predictions
+from ai.inference import predict_panel_image, recommend_candidates
 from backend.core import InvalidEvent, Store
 from backend.database import SCHEMA_VERSION
 from backend.engines.quality import PANELS
@@ -288,6 +293,26 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 run_id = q.get('run_id', [None])[0]
                 return self.send(200, store.energy_summary(origin=origin or 'device', bucket=bucket, sim_run_id=run_id))
 
+            if path == '/api/v1/ai/classes':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'classes': list(VISION_CLASSES)})
+
+            if path == '/api/v1/ai/roi-config':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, get_roi_config())
+
+            if path == '/api/v1/ai/candidates':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, recommend_candidates())
+
+            if path == '/api/v1/evidence':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'evidence': store.list_evidence(q.get('panel_id', [None])[0], origin=origin)})
+
             if path == '/api/v1/ai/models':
                 if not self.auth_user('read'):
                     return
@@ -476,6 +501,9 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 '/api/v1/fault/state': 'fault:state',
                 '/api/v1/notifications/ack': 'notification:ack',
                 '/api/v1/ai/fuse': 'ai:fuse',
+                '/api/v1/ai/dataset/validate': 'ai:fuse',
+                '/api/v1/ai/evaluate': 'ai:fuse',
+                '/api/v1/ai/infer': 'ai:fuse',
                 '/api/v1/evidence/upload': 'evidence:upload',
                 '/api/v1/evidence/review': 'evidence:upload',
                 '/api/v1/users': 'user:manage',
@@ -503,6 +531,18 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if path == '/api/v1/notifications/ack':
                     ok = store.ack_notification(body.get('id'), actor=user['user_id'])
                     return self.send(200, {'acknowledged': ok})
+                if path == '/api/v1/ai/dataset/validate':
+                    return self.send(200, validate_manifest(body))
+                if path == '/api/v1/ai/evaluate':
+                    return self.send(200, evaluate_predictions(
+                        body.get('records', []),
+                        dataset_version=body.get('dataset_version', 'unknown'),
+                        model_version=body.get('model_version', 'unknown'),
+                        split=body.get('split', 'test'),
+                        data_origin=body.get('data_origin', 'synthetic_fixture'),
+                    ))
+                if path == '/api/v1/ai/infer':
+                    return self.send(200, predict_panel_image(panel_id=body.get('panel_id'), registered_model=None))
                 if path == '/api/v1/ai/fuse':
                     res = store.run_fusion(
                         body.get('panel_id'),

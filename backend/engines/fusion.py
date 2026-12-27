@@ -12,12 +12,13 @@ import datetime as dt
 import json
 import uuid
 
-FUSION_VERSION = 'fusion-rules-v1.1'
+FUSION_VERSION = 'fusion-rules-v1.2'
 
 
 def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='valid',
                   common_cause=False, critical_fault=False, data_origin='device',
-                  event_id=None, vision_trusted=True, vision_trust_reason=None):
+                  event_id=None, vision_trusted=True, vision_trust_reason=None,
+                  recent_fault_count=0, last_clean_failed=False):
     """Apply the SolarGuard evidence fusion matrix with strict trust gating & abstention."""
     vision_class = (vision_event or {}).get('class', 'unknown')
     vision_quality = (vision_event or {}).get('quality', 'unknown')
@@ -47,19 +48,23 @@ def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='
         decision = ('normal', 'low', 'info', 'monitor',
                     'Electrical output is within expected range.')
     elif electrical_status == 'persistent_anomaly':
-        if not vision_trusted or vision_quality != 'valid' or vision_class == 'unknown':
+        if last_clean_failed:
+            decision = ('post_clean_unresolved', 'medium', 'warning', 'manual_inspection',
+                        'Previous cleaning did not resolve deficit; escalate instead of re-cleaning.')
+        elif not vision_trusted or vision_quality != 'valid' or vision_class == 'unknown':
             extra = f' Trust check: {vision_trust_reason}.' if vision_trust_reason else ''
-            decision = ('unknown_insufficient_evidence', 'high', 'warning', 'unknown_no_dispatch',
+            act = 'reinspection_required' if recent_fault_count >= 2 else 'unknown_no_dispatch'
+            decision = ('unknown_insufficient_evidence', 'high', 'warning', act,
                         f'Vision evidence is unavailable/unreliable (quality={vision_quality}, class={vision_class}).{extra}')
         elif vision_class == 'visible_soiling':
             decision = ('confirmed_visible_soiling', 'medium', 'warning', 'cleaning_candidate',
                         'Persistent electrical deficit corroborated by trusted visible soiling evidence.')
-        elif vision_class == 'shade':
+        elif vision_class in ('shade', 'shading'):
             decision = ('partial_shading', 'medium', 'warning', 'investigate_shading',
                         'Persistent deficit appears consistent with shading; cleaning not indicated.')
-        elif vision_class == 'obstruction':
-            decision = ('obstruction', 'medium', 'warning', 'manual_inspection',
-                        'Visible obstruction detected; manual clearance required.')
+        elif vision_class in ('obstruction', 'visible_debris'):
+            decision = ('obstruction_or_debris', 'medium', 'warning', 'manual_inspection',
+                        'Visible obstruction/debris detected; manual clearance required.')
         elif vision_class == 'visible_damage':
             decision = ('visible_damage', 'low', 'critical', 'manual_damage_inspection',
                         'Visible surface damage detected; inhibit cleaning and inspect manually.')

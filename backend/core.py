@@ -460,21 +460,36 @@ class Store:
         with self.lock, self.connection:
             self.connection.execute(
                 'INSERT INTO evidence_items(evidence_id,panel_id,event_id,storage_key,sha256,mime_type,size_bytes,'
-                'roi_id,quality,vision_class,score,model_version,data_origin,config_rev,created_at) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'width,height,roi_id,quality,vision_class,score,model_version,data_origin,config_rev,created_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     ev_id, panel_id, event_id, meta.get('storage_key'), meta.get('sha256'),
-                    meta.get('mime_type'), meta.get('size_bytes'), roi_id, quality,
-                    vision_class, score, model_version, data_origin, config_rev, stamp,
+                    meta.get('mime_type'), meta.get('size_bytes'), meta.get('width'), meta.get('height'),
+                    roi_id, quality, vision_class, score, model_version, data_origin, config_rev, stamp,
                 ),
             )
         return {'evidence_id': ev_id, 'panel_id': panel_id, 'sha256': meta.get('sha256'),
+                'width': meta.get('width'), 'height': meta.get('height'),
                 'storage_key': meta.get('storage_key'), 'quality': quality, 'data_origin': data_origin,
                 'config_rev': config_rev, 'created_at': stamp}
 
+    def list_evidence(self, panel_id=None, origin=None, limit=100):
+        limit = max(1, min(500, int(limit)))
+        clauses, params = [], []
+        if panel_id:
+            clauses.append('panel_id=?')
+            params.append(panel_id)
+        if origin and origin != 'all':
+            clauses.append('data_origin=?')
+            params.append(origin)
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        params.append(limit)
+        with self.lock:
+            return [dict(r) for r in self.connection.execute(f'SELECT * FROM evidence_items{where} ORDER BY created_at DESC LIMIT ?', params).fetchall()]
+
     def review_evidence(self, evidence_id, vision_class, quality='valid', reviewer='operator'):
         """Explicitly record a human inspection label on a stored evidence item."""
-        valid_classes = ('visible_soiling', 'shade', 'obstruction', 'visible_damage', 'apparently_clean', 'unknown')
+        valid_classes = ('visible_soiling', 'visible_debris', 'shade', 'shading', 'obstruction', 'visible_damage', 'apparently_clean', 'unknown')
         if vision_class not in valid_classes:
             raise InvalidEvent('Invalid vision_class')
         if quality not in ('valid', 'invalid', 'stale', 'unknown'):
@@ -581,6 +596,16 @@ class Store:
             has_crit = self.connection.execute(
                 "SELECT 1 FROM faults WHERE origin=? AND severity='critical' AND state!='resolved'", (origin,)
             ).fetchone() is not None
+            recent_fault_count = self.connection.execute(
+                'SELECT COUNT(*) FROM faults WHERE origin=? AND panel_id=?', (origin, panel_id)
+            ).fetchone()[0]
+            last_clean_failed = False
+            if origin == 'simulated':
+                row_j = self.connection.execute(
+                    "SELECT state, reason FROM sim_jobs WHERE panel_id=? ORDER BY updated_at DESC LIMIT 1",
+                    (panel_id,),
+                ).fetchone()
+                last_clean_failed = bool(row_j and row_j['reason'] == 'RECOVERY_NOT_CONFIRMED')
             data_qual = panel_samples[-1]['quality'] if panel_samples else 'unknown'
             decision = fuse_evidence(
                 panel_id=panel_id,
@@ -593,6 +618,8 @@ class Store:
                 event_id=event_id,
                 vision_trusted=trusted,
                 vision_trust_reason=trust_reason,
+                recent_fault_count=recent_fault_count,
+                last_clean_failed=last_clean_failed,
             )
             record_decision(self.connection, decision)
         return {'diagnostics': diag, 'common_cause': common, 'decision': decision}

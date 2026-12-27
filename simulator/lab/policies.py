@@ -125,13 +125,22 @@ class ThresholdPolicy(BasePolicy):
 
     def _record(self, obs: PolicyObservation):
         for pid in PANEL_IDS:
-            tel = obs.telemetry.get(pid, {})
-            if tel.get('quality') == 'valid' and (tel.get('reference_light_value') or 0) >= self.optimizer.min_light:
-                exp = tel.get('expected_power_w')
-                pwr = tel.get('power_w')
-                if exp and exp > 0 and pwr is not None:
-                    self._ratios[pid].append(pwr / exp)
-                    self._ratios[pid] = self._ratios[pid][-10:]
+            tel = obs.telemetry.get(pid)
+            # D0.1: Reset persistence immediately on missing, invalid, dropped, or low-light readings
+            if (
+                not tel
+                or tel.get('quality') != 'valid'
+                or (tel.get('reference_light_value') or 0) < self.optimizer.min_light
+            ):
+                self._ratios[pid] = []
+                continue
+            exp = tel.get('expected_power_w')
+            pwr = tel.get('power_w')
+            if exp and exp > 0 and pwr is not None:
+                self._ratios[pid].append(pwr / exp)
+                self._ratios[pid] = self._ratios[pid][-10:]
+            else:
+                self._ratios[pid] = []
 
     def decide(self, obs: PolicyObservation) -> dict:
         self._record(obs)
@@ -165,13 +174,22 @@ class EvidenceGatedPolicy(BasePolicy):
 
     def _record(self, obs: PolicyObservation):
         for pid in PANEL_IDS:
-            tel = obs.telemetry.get(pid, {})
-            if tel.get('quality') == 'valid' and (tel.get('reference_light_value') or 0) >= self.optimizer.min_light:
-                exp = tel.get('expected_power_w')
-                pwr = tel.get('power_w')
-                if exp and exp > 0 and pwr is not None:
-                    self._ratios[pid].append(pwr / exp)
-                    self._ratios[pid] = self._ratios[pid][-10:]
+            tel = obs.telemetry.get(pid)
+            # D0.1: Reset persistence immediately on missing, invalid, dropped, or low-light readings
+            if (
+                not tel
+                or tel.get('quality') != 'valid'
+                or (tel.get('reference_light_value') or 0) < self.optimizer.min_light
+            ):
+                self._ratios[pid] = []
+                continue
+            exp = tel.get('expected_power_w')
+            pwr = tel.get('power_w')
+            if exp and exp > 0 and pwr is not None:
+                self._ratios[pid].append(pwr / exp)
+                self._ratios[pid] = self._ratios[pid][-10:]
+            else:
+                self._ratios[pid] = []
 
     def decide(self, obs: PolicyObservation) -> dict:
         self._record(obs)

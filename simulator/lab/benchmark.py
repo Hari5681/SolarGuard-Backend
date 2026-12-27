@@ -57,6 +57,10 @@ def run_benchmark(scenarios=None, seeds=(11, 22, 33), policies=None, step_second
                     'inspection_count': res['inspection_count'],
                     'cleaning_count': res['cleaning_count'],
                     'false_dispatches': res['false_dispatches'],
+                    'cleanable_episodes': res['cleanable_episodes'],
+                    'cleanable_panels': res['cleanable_panels'],
+                    'missed_cleanable_episodes': res['missed_cleanable_episodes'],
+                    'missed_cleanable_panels': res['missed_cleanable_panels'],
                     'missed_cleanable_events': res['missed_cleanable_events'],
                     'abstentions': res['abstentions'],
                     'blocked_safety': res['blocked_safety'],
@@ -88,6 +92,7 @@ def run_benchmark(scenarios=None, seeds=(11, 22, 33), policies=None, step_second
         }
 
     return {
+        'benchmark_version': '2.0',
         'generated_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
         'data_origin': 'simulated',
         'calibrated': False,
@@ -114,7 +119,9 @@ def benchmark_to_csv(report):
     cols = [
         'scenario', 'seed', 'policy', 'total_generated_wh', 'baseline_no_clean_wh',
         'recovered_energy_wh', 'robot_energy_wh', 'net_energy_wh',
-        'inspection_count', 'cleaning_count', 'false_dispatches', 'missed_cleanable_events',
+        'inspection_count', 'cleaning_count', 'false_dispatches',
+        'cleanable_episodes', 'cleanable_panels', 'missed_cleanable_episodes', 'missed_cleanable_panels',
+        'missed_cleanable_events',
         'abstentions', 'blocked_safety', 'mission_successes', 'failed_docking',
         'maintenance_escalations', 'avg_decision_latency_ticks',
     ]

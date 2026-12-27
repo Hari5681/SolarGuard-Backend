@@ -81,6 +81,13 @@ class SimulationRunner:
             'decision_latencies': [],
             'first_cleanable_step': None,
             'first_clean_decision_step': None,
+            # D0.4: per-panel & per-episode cleanable opportunity tracking
+            'cleanable_panels_seen': [],
+            'cleaned_cleanable_panels': [],
+            'cleanable_episodes': 0,
+            'cleanable_episodes_cleaned': 0,
+            '_prev_cleanable': {p: False for p in PANEL_IDS},
+            '_episode_cleaned': {p: False for p in PANEL_IDS},
         }
 
         self.emitted_events = []
@@ -119,8 +126,8 @@ class SimulationRunner:
                 sink(ev)
         return delivered
 
-    def _advance_mission(self, latest_obs, step_truth, sink):
-        """Advance active mission through ACK -> cleaning -> returning -> docked -> verifying."""
+    def _advance_mission(self, delivered_obs, step_truth, sink):
+        """Advance active mission, rechecking safety interlocks at EVERY stage (D0.2)."""
         m = self.mission
         if not m:
             return []
@@ -129,9 +136,24 @@ class SimulationRunner:
         pid = m['panel_id']
         job_id = m['job_id']
 
+        # D0.2: Recheck hardware/safety interlocks during EVERY active mission stage
+        safety_ok = self.robot.can_move(self.battery) and (not self.warehouse.charge_allowed)
+        if stage in ('cleaning', 'returning') and not safety_ok:
+            self.metrics['blocked_safety'] += 1
+            self.metrics['maintenance_escalations'] += 1
+            self.escalated_panels.add(pid)
+            self.robot.state = 'stopped_safe'
+            self.robot.target_panel = None
+            out.extend(self._deliver(self._envelope(
+                'job.result', 'SG-ROBOT', pid, job_id=job_id,
+                status='failed', cleaning_outcome='aborted_safety', dock_outcome='unknown',
+                reason_codes=['SAFETY_INTERLOCK_TRIPPED'],
+            ), sink))
+            self.mission = None
+            return out
+
         if stage == 'requested':
-            # Safety gate: hardware stop, obstacle, battery reserve, charge interlock
-            if not self.robot.can_move(self.battery) or self.warehouse.charge_allowed:
+            if not safety_ok:
                 self.metrics['blocked_safety'] += 1
                 out.extend(self._deliver(self._envelope(
                     'job.ack', 'SG-ROBOT', pid, job_id=job_id, status='rejected', interlock_status='BLOCKED'
@@ -157,13 +179,19 @@ class SimulationRunner:
             self.warehouse.motion_disabled = False
 
         elif stage == 'cleaning':
-            # Record post-hoc ground-truth check on whether dispatched cleaning targeted a cleanable fault
-            if not step_truth['panels'][pid]['cleanable']:
+            if step_truth['panels'][pid]['cleanable']:
+                if pid not in self.metrics['cleaned_cleanable_panels']:
+                    self.metrics['cleaned_cleanable_panels'].append(pid)
+                if not self.metrics['_episode_cleaned'][pid]:
+                    self.metrics['_episode_cleaned'][pid] = True
+                    self.metrics['cleanable_episodes_cleaned'] += 1
+            else:
                 self.metrics['false_dispatches'] += 1
             self.metrics['cleaning_count'] += 1
             self.attempts_by_panel[pid] += 1
             self.battery.consume_wh(self.robot.energy_per_mission_wh * 0.6)
-            m['before_ratio'] = latest_obs[pid].get('relative_performance')
+            obs_p = delivered_obs.get(pid)
+            m['before_ratio'] = obs_p.get('relative_performance') if obs_p else None
             # Apply physical cleaning (only reduces removable soiling; non-cleanable faults persist!)
             target_model = self.panels[pid]
             if self.robot.wrong_panel:
@@ -195,7 +223,14 @@ class SimulationRunner:
             m['stage'] = 'verifying'
 
         elif stage == 'verifying':
-            after_ratio = latest_obs[pid].get('relative_performance')
+            obs_p = delivered_obs.get(pid)
+            if obs_p is None:
+                # D0.2/D0.3: Communication loss during verification -> safe escalation
+                self.metrics['maintenance_escalations'] += 1
+                self.escalated_panels.add(pid)
+                self.mission = None
+                return out
+            after_ratio = obs_p.get('relative_performance')
             before_ratio = m.get('before_ratio')
             recovered = (
                 before_ratio is not None and after_ratio is not None
@@ -227,15 +262,26 @@ class SimulationRunner:
         light = env_sample['light']
         temp_c = env_sample['temp_c']
         delivered = []
-        latest_obs = {}
+        # D0.3: Separate generated observations from network-delivered observations!
+        delivered_obs = {}
         step_truth = {'step': self.step_index, 'virtual_time_utc': self.clock.now_iso(), 'env': env_sample, 'panels': {}}
 
         for pid in PANEL_IDS:
             phys = self.panels[pid].step(light, self.clock.step_seconds)
             truth = self.panels[pid].hidden_ground_truth()
             step_truth['panels'][pid] = truth
-            if truth['cleanable'] and self.metrics['first_cleanable_step'] is None:
-                self.metrics['first_cleanable_step'] = self.step_index
+            is_cleanable = bool(truth['cleanable'])
+            prev_cleanable = bool(self.metrics['_prev_cleanable'].get(pid, False))
+            if is_cleanable:
+                if self.metrics['first_cleanable_step'] is None:
+                    self.metrics['first_cleanable_step'] = self.step_index
+                if pid not in self.metrics['cleanable_panels_seen']:
+                    self.metrics['cleanable_panels_seen'].append(pid)
+                if not prev_cleanable:
+                    self.metrics['cleanable_episodes'] += 1
+                    self.metrics['_episode_cleaned'][pid] = False
+            self.metrics['_prev_cleanable'][pid] = is_cleanable
+
             obs = self.sensor.measure(self.rng_sensor, pid, phys, self.step_index, temp_c)
             ev = self._envelope(
                 'panel.telemetry', 'SG-PANEL', pid,
@@ -254,20 +300,24 @@ class SimulationRunner:
                 load_id='SIM-LOAD',
                 shadow_state='clear' if not env_sample['cloud_active'] else 'cloud',
             )
-            latest_obs[pid] = ev
-            delivered.extend(self._deliver(ev, sink))
+            sent = self._deliver(ev, sink)
+            delivered.extend(sent)
+            # Only packets actually delivered by NetworkModel are visible to policies!
+            if sent:
+                delivered_obs[pid] = sent[0]
 
-        # Common-cause check computed strictly from public telemetry observations
+        # Common-cause check computed strictly from DELIVERED public telemetry observations
         valid_ratios = [
-            latest_obs[p]['relative_performance']
+            delivered_obs[p]['relative_performance']
             for p in PANEL_IDS
-            if latest_obs[p]['quality'] == 'valid' and latest_obs[p]['relative_performance'] is not None
+            if p in delivered_obs and delivered_obs[p]['quality'] == 'valid'
+            and delivered_obs[p]['relative_performance'] is not None
         ]
         common_cause = (len(valid_ratios) == len(PANEL_IDS) and all(r < 0.80 for r in valid_ratios))
 
         # Advance active mission if any; otherwise ask policy using restricted PolicyObservation
         if self.mission is not None:
-            delivered.extend(self._advance_mission(latest_obs, step_truth, sink))
+            delivered.extend(self._advance_mission(delivered_obs, step_truth, sink))
         else:
             cam_events = []
 
@@ -290,7 +340,7 @@ class SimulationRunner:
 
             pol_obs = PolicyObservation(
                 step=self.step_index,
-                telemetry=latest_obs,
+                telemetry=delivered_obs,
                 common_cause_drop=common_cause,
                 battery_soc=self.battery.soc,
                 robot_docked=(self.robot.state == 'docked' and self.warehouse.contact_confirmed),
@@ -380,6 +430,10 @@ class SimulationRunner:
             'failed_docking': 0, 'maintenance_escalations': 0, 'abstentions': 0,
             'blocked_safety': 0, 'false_dispatches': 0, 'decision_latencies': [],
             'first_cleanable_step': None, 'first_clean_decision_step': None,
+            'cleanable_panels_seen': [], 'cleaned_cleanable_panels': [],
+            'cleanable_episodes': 0, 'cleanable_episodes_cleaned': 0,
+            '_prev_cleanable': {p: False for p in PANEL_IDS},
+            '_episode_cleaned': {p: False for p in PANEL_IDS},
         }
         self.emitted_events = []
         self.ground_truth_log = []
@@ -460,8 +514,12 @@ class SimulationRunner:
 
     def result_summary(self):
         lat = self.metrics['decision_latencies']
-        had_cleanable = self.metrics['first_cleanable_step'] is not None
-        missed = int(had_cleanable and self.metrics['cleaning_count'] == 0)
+        ep_total = self.metrics['cleanable_episodes']
+        ep_cleaned = self.metrics['cleanable_episodes_cleaned']
+        panels_seen = len(self.metrics['cleanable_panels_seen'])
+        panels_cleaned = len(self.metrics['cleaned_cleanable_panels'])
+        missed_episodes = max(0, ep_total - ep_cleaned)
+        missed_panels = max(0, panels_seen - panels_cleaned)
         return {
             'run_id': self.run_id,
             'scenario': self.scenario_name,
@@ -480,7 +538,11 @@ class SimulationRunner:
             'inspection_count': self.metrics['inspection_count'],
             'cleaning_count': self.metrics['cleaning_count'],
             'false_dispatches': self.metrics['false_dispatches'],
-            'missed_cleanable_events': missed,
+            'cleanable_episodes': ep_total,
+            'cleanable_panels': panels_seen,
+            'missed_cleanable_episodes': missed_episodes,
+            'missed_cleanable_panels': missed_panels,
+            'missed_cleanable_events': missed_episodes,
             'abstentions': self.metrics['abstentions'],
             'blocked_safety': self.metrics['blocked_safety'],
             'mission_successes': self.metrics['mission_successes'],

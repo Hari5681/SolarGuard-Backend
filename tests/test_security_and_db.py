@@ -146,9 +146,10 @@ class SecurityAndDatabaseTests(unittest.TestCase):
         self.assertEqual(csv_safe('=CMD|calc'), "'=CMD|calc")
         self.assertEqual(csv_safe('normal'), 'normal')
 
-        valid_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 16
+        valid_png = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00@\x00\x00\x00@\x08\x02\x00\x00\x00'
         meta = validate_image_upload(valid_png, filename='../../evil.png')
         self.assertEqual(meta['mime_type'], 'image/png')
+        self.assertEqual((meta['width'], meta['height']), (64, 64))
         self.assertNotIn('..', meta['storage_key'])
         with self.assertRaises(ValueError):
             validate_image_upload(b'not-an-image', filename='bad.txt')
