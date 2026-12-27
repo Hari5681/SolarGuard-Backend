@@ -8,7 +8,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 DEFAULT_PANELS = (
     ('SG-P01', 'P01', 'SIM-LAYOUT-1', 'SIM-LOAD', 'SIM-NOT-CALIBRATED', None, None, None),
@@ -319,6 +319,61 @@ def _migrate_v3(conn):
     """)
 
 
+def _migrate_v4(conn):
+    """v4 Stage B: cross-origin/run event & fault scoping, sim_lab_runs persistence."""
+    _add_column_if_missing(conn, 'events', 'sim_run_id', 'TEXT')
+    _add_column_if_missing(conn, 'faults', 'sim_run_id', 'TEXT')
+    # Backfill sim_run_id from existing payloads where present
+    conn.execute(
+        "UPDATE events SET sim_run_id = json_extract(payload, '$.sim_run_id') "
+        "WHERE sim_run_id IS NULL AND origin='simulated' AND json_extract(payload, '$.sim_run_id') IS NOT NULL"
+    )
+    conn.executescript("""
+    -- Rebuild events table with origin + sim_run_id scoped uniqueness so separate
+    -- origins and simulation runs can never collide on (node_id, boot_id, seq).
+    CREATE TABLE IF NOT EXISTS events_v4(
+        id INTEGER PRIMARY KEY,
+        node_id TEXT,
+        boot_id TEXT,
+        seq INTEGER,
+        message_type TEXT,
+        panel_id TEXT,
+        received_at TEXT,
+        origin TEXT,
+        sim_run_id TEXT,
+        payload TEXT
+    );
+    INSERT INTO events_v4(id,node_id,boot_id,seq,message_type,panel_id,received_at,origin,sim_run_id,payload)
+        SELECT id,node_id,boot_id,seq,message_type,panel_id,received_at,origin,sim_run_id,payload FROM events;
+    DROP TABLE events;
+    ALTER TABLE events_v4 RENAME TO events;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_events_origin_run_node_boot_seq
+        ON events(origin, COALESCE(sim_run_id, ''), node_id, boot_id, seq);
+    CREATE INDEX IF NOT EXISTS idx_events_type_panel_id ON events(message_type, panel_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_events_origin_type_id ON events(origin, message_type, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_events_origin_run_node_boot_seq ON events(origin, COALESCE(sim_run_id, ''), node_id, boot_id, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_events_received_at ON events(received_at DESC);
+
+    CREATE TABLE IF NOT EXISTS sim_lab_runs(
+        run_id TEXT PRIMARY KEY,
+        scenario TEXT NOT NULL,
+        seed INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('created','running','paused','completed','failed','reset')),
+        virtual_time_utc TEXT,
+        step_index INTEGER NOT NULL DEFAULT 0,
+        total_steps INTEGER NOT NULL DEFAULT 0,
+        config_json TEXT NOT NULL,
+        checkpoint_json TEXT,
+        result_json TEXT,
+        ground_truth_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sim_lab_runs_state ON sim_lab_runs(state, updated_at DESC);
+    """)
+
+
 def apply_migrations(conn):
     """Apply pending schema migrations atomically and return final schema version."""
     configure_connection(conn)
@@ -348,6 +403,14 @@ def apply_migrations(conn):
             )
             conn.execute('PRAGMA user_version = 3')
             current = 3
+        if current < 4:
+            _migrate_v4(conn)
+            conn.execute(
+                'INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(?,?,?)',
+                (4, utc_now(), 'Stage B: origin/run-scoped event uniqueness, fault sim_run_id, sim_lab_runs'),
+            )
+            conn.execute('PRAGMA user_version = 4')
+            current = 4
     return current
 
 

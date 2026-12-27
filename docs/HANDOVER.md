@@ -50,3 +50,14 @@ Fixed all 5 reproduced v0.2 correctness & evidence-isolation issues (DB schema `
 5. **Energy calculation accuracy:** `summarize_energy()` computes `relative_performance` / `normalized_deficit` / `estimated_loss_w` strictly on paired valid samples (`power_w` and positive `expected_power_w`), tracks monotonic `energy_wh` counter resets, counts missing intervals (`>30s`), flags `mixed_simulation_runs`, and supports `sim_run_id` filtering.
 - **Additional Stage A:** Reopening notifications + `recurred` audit entries when resolved faults recur; verified backup/restore across schema v3.
 - **Verified results (Python 3.12.10, HOST-TESTED / SYNTHETIC):** `compileall` exit 0; **38/38** unit/integration/regression tests passed (`3.216s`); **6/6** HTTP smoke scenarios passed. Hardware actuation remains hard-disabled (`403 HARDWARE_ACTUATION_DISABLED`).
+
+## Modular Backend v0.3 — Stage B Simulation Lab & Review Hardening (2026-12-27, branch `feature/v0.3-stage-a-isolation-correctness`)
+Addressed all 5 additional review findings (DB schema `PRAGMA user_version = 4`):
+1. Mandatory evidence `event_id`, `config_rev`, `roi_id` (`<panel_id>-ROI`), origin, and freshness (`max_age_seconds=120`) binding in `_verify_stored_evidence()`.
+2. Recurring resolved faults now reopen to `state='open'`, clear `resolved_at`, log `recurred` + `open` in `fault_audit`, and reopen notifications so alarms are restored.
+3. Scoped event uniqueness (`uq_events_origin_run_node_boot_seq`), sequence checks, and fault identity across `origin` and `sim_run_id`.
+4. Blocked cross-origin `enroll_device()` overwrites so simulated enrollment never replaces a real `device` registration or its credentials.
+5. Partitioned `summarize_energy()` by `origin` (`by_origin`) and `sim_run_id` (`by_run`) so unrelated energy counters are never merged.
+- Implemented modular simulation laboratory ([SIMULATION_LAB.md](SIMULATION_LAB.md)): `simulator/lab/` (`clock.py`, `models.py`, `scenarios.py`, `runner.py`) with 13 deterministic scenarios, virtual clock, hidden ground-truth separation, checkpoints, and REST simulation management APIs (`/api/v1/simulation/*`).
+- Fixed Windows sub-millisecond clock-tie flake in `simulator/closed_loop.py` (`pause()` sleeps 5ms when `interval==0`) without relaxing `workflow.py`'s strict timestamp safety check.
+- **Verified results (Python 3.12.10, HOST-TESTED / SYNTHETIC):** `compileall` exit 0; **45/45** unit/integration/regression tests passed (`4.135s`); **6/6** HTTP smoke scenarios passed. Physical actuation remains hard-disabled (`403 HARDWARE_ACTUATION_DISABLED`).

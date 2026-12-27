@@ -141,10 +141,22 @@ class Store:
         token = generate_token('sgd' if data_origin == 'device' else 'sgs')
         cred_id = 'CRD-' + uuid.uuid4().hex[:16]
         with self.lock, self.connection:
+            existing = self.connection.execute(
+                'SELECT data_origin FROM devices WHERE node_id=?', (node_id,)
+            ).fetchone()
+            if existing and existing['data_origin'] != data_origin:
+                self.connection.execute(
+                    'INSERT INTO security_audit(event_type,actor,resource,outcome,detail,created_at) VALUES(?,?,?,?,?,?)',
+                    ('device.enroll', actor, node_id, 'denied',
+                     f'cross_origin_conflict existing={existing["data_origin"]} requested={data_origin}', stamp),
+                )
+                raise InvalidEvent(
+                    f'Cannot overwrite {existing["data_origin"]} device registration with {data_origin}'
+                )
             self.connection.execute(
                 'INSERT INTO devices(node_id,device_class,data_origin,capabilities_json,firmware_rev,config_rev,active,enrolled_at,updated_at) '
                 'VALUES(?,?,?,?,?,?,1,?,?) '
-                'ON CONFLICT(node_id) DO UPDATE SET data_origin=excluded.data_origin, device_class=excluded.device_class, '
+                'ON CONFLICT(node_id) DO UPDATE SET device_class=excluded.device_class, '
                 'capabilities_json=excluded.capabilities_json, firmware_rev=excluded.firmware_rev, '
                 'config_rev=excluded.config_rev, active=1, updated_at=excluded.updated_at',
                 (node_id, device_class, data_origin, json.dumps(capabilities or []), firmware_rev, config_rev, stamp, stamp),
@@ -243,31 +255,33 @@ class Store:
                 raise InvalidEvent('Token not authorized for data_origin')
 
         stamp = utc()
+        sim_run_id = e.get('sim_run_id') if e['data_origin'] == 'simulated' else None
+        run_scope = sim_run_id or ''
         with self.lock, self.connection:
             enforce_seq = (
-                (e.get('sim_run_id') and e['data_origin'] == 'simulated')
+                (sim_run_id and e['data_origin'] == 'simulated')
                 or e['data_origin'] == 'device'
             )
             if enforce_seq:
-                if e.get('sim_run_id') and e['data_origin'] == 'simulated' and not clock_fresh(e):
+                if sim_run_id and e['data_origin'] == 'simulated' and not clock_fresh(e):
                     raise InvalidEvent('Stale or unsynced fixture event')
                 if e['data_origin'] == 'device' and e['time_quality'] == 'synced' and not clock_fresh(e, max_age_s=60, max_skew_s=10):
                     raise InvalidEvent('Stale or out-of-window device event')
                 previous = self.connection.execute(
-                    'SELECT MAX(seq) FROM events WHERE node_id=? AND boot_id=?',
-                    (e['node_id'], e['boot_id']),
+                    "SELECT MAX(seq) FROM events WHERE origin=? AND COALESCE(sim_run_id, '')=? AND node_id=? AND boot_id=?",
+                    (e['data_origin'], run_scope, e['node_id'], e['boot_id']),
                 ).fetchone()[0]
                 if previous is not None and e['seq'] < previous:
                     duplicate = self.connection.execute(
-                        'SELECT 1 FROM events WHERE node_id=? AND boot_id=? AND seq=?',
-                        (e['node_id'], e['boot_id'], e['seq']),
+                        "SELECT 1 FROM events WHERE origin=? AND COALESCE(sim_run_id, '')=? AND node_id=? AND boot_id=? AND seq=?",
+                        (e['data_origin'], run_scope, e['node_id'], e['boot_id'], e['seq']),
                     ).fetchone()
                     if not duplicate:
                         raise InvalidEvent('Out-of-order event sequence')
 
             c = self.connection.execute(
-                'INSERT OR IGNORE INTO events(node_id,boot_id,seq,message_type,panel_id,received_at,origin,payload) VALUES(?,?,?,?,?,?,?,?)',
-                (e['node_id'], e['boot_id'], e['seq'], e['message_type'], e.get('panel_id'), stamp, e['data_origin'], json.dumps(e, allow_nan=False)),
+                'INSERT OR IGNORE INTO events(node_id,boot_id,seq,message_type,panel_id,received_at,origin,sim_run_id,payload) VALUES(?,?,?,?,?,?,?,?,?)',
+                (e['node_id'], e['boot_id'], e['seq'], e['message_type'], e.get('panel_id'), stamp, e['data_origin'], sim_run_id, json.dumps(e, allow_nan=False)),
             )
             inserted = c.rowcount == 1
             if inserted:
@@ -292,31 +306,43 @@ class Store:
                 if not isinstance(fid, str) or not 1 <= len(fid) <= 100 or not isinstance(code, str) or not 1 <= len(code) <= 60 or sev not in ('info', 'warning', 'critical'):
                     raise InvalidEvent('Invalid fault')
                 existing = self.connection.execute(
-                    'SELECT panel_id,origin,code,severity,state,recurrence_count FROM faults WHERE fault_id=?',
+                    'SELECT panel_id,origin,sim_run_id,code,severity,state,recurrence_count FROM faults WHERE fault_id=?',
                     (fid,),
                 ).fetchone()
-                if existing and (existing['panel_id'], existing['origin'], existing['code'], existing['severity']) != (e['panel_id'], e['data_origin'], code, sev):
+                if existing and (
+                    existing['panel_id'], existing['origin'], existing['sim_run_id'] or '', existing['code'], existing['severity']
+                ) != (e['panel_id'], e['data_origin'], run_scope, code, sev):
                     raise InvalidEvent('Conflicting fault identity')
                 if existing:
                     new_count = (existing['recurrence_count'] or 1) + 1
-                    self.connection.execute(
-                        'UPDATE faults SET last_seen=?, updated_at=?, recurrence_count=? WHERE fault_id=?',
-                        (stamp, stamp, new_count, fid),
-                    )
                     if existing['state'] == 'resolved':
+                        # Reopen recurring resolved fault so applicable alarms are restored!
+                        self.connection.execute(
+                            "UPDATE faults SET state='open', resolved_at=NULL, last_seen=?, updated_at=?, recurrence_count=? WHERE fault_id=?",
+                            (stamp, stamp, new_count, fid),
+                        )
                         self.connection.execute(
                             'INSERT INTO fault_audit(fault_id,from_state,to_state,actor,reason,created_at) VALUES(?,?,?,?,?,?)',
                             (fid, 'resolved', 'recurred', e['node_id'], f'{code} (count={new_count})', stamp),
                         )
                         self.connection.execute(
-                            "UPDATE notifications SET state='open', message=? WHERE dedup_key=?",
+                            'INSERT INTO fault_audit(fault_id,from_state,to_state,actor,reason,created_at) VALUES(?,?,?,?,?,?)',
+                            (fid, 'recurred', 'open', e['node_id'], f'reopened_on_recurrence (count={new_count})', stamp),
+                        )
+                        self.connection.execute(
+                            "UPDATE notifications SET state='open', ack_at=NULL, ack_by=NULL, message=? WHERE dedup_key=?",
                             (f'Fault {fid} recurred on {e["panel_id"]} (count={new_count})', f'fault:{fid}'),
+                        )
+                    else:
+                        self.connection.execute(
+                            'UPDATE faults SET last_seen=?, updated_at=?, recurrence_count=? WHERE fault_id=?',
+                            (stamp, stamp, new_count, fid),
                         )
                 else:
                     self.connection.execute(
-                        'INSERT INTO faults(fault_id,panel_id,code,severity,state,first_seen,last_seen,origin,event_id,updated_at,recurrence_count) '
-                        'VALUES(?,?,?,?,?,?,?,?,?,?,1)',
-                        (fid, e['panel_id'], code, sev, 'open', stamp, stamp, e['data_origin'], e.get('event_id'), stamp),
+                        'INSERT INTO faults(fault_id,panel_id,code,severity,state,first_seen,last_seen,origin,sim_run_id,event_id,updated_at,recurrence_count) '
+                        'VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
+                        (fid, e['panel_id'], code, sev, 'open', stamp, stamp, e['data_origin'], sim_run_id, e.get('event_id'), stamp),
                     )
                     self.connection.execute(
                         'INSERT INTO fault_audit(fault_id,from_state,to_state,actor,reason,created_at) VALUES(?,?,?,?,?,?)',
@@ -458,8 +484,9 @@ class Store:
         self.log_security('evidence.review', 'allowed', actor=reviewer, resource=evidence_id, detail=f'class={vision_class} quality={quality}')
         return row
 
-    def _verify_stored_evidence(self, panel_id, origin, evidence_id=None, event_id=None, expected_config_rev=None):
-        """Verify stored camera evidence against panel, origin, event, config_rev, and trust source."""
+    def _verify_stored_evidence(self, panel_id, origin, evidence_id=None, event_id=None,
+                                expected_config_rev=None, max_age_seconds=120):
+        """Strictly verify stored evidence: mandatory event_id, config_rev, ROI, freshness, origin, and trust source."""
         if not evidence_id:
             return None, False, 'NO_STORED_EVIDENCE_ID'
         row = self.connection.execute('SELECT * FROM evidence_items WHERE evidence_id=?', (evidence_id,)).fetchone()
@@ -469,12 +496,25 @@ class Store:
             return None, False, 'EVIDENCE_PANEL_MISMATCH'
         if row['data_origin'] != origin:
             return None, False, 'EVIDENCE_ORIGIN_MISMATCH'
-        if event_id and row['event_id'] and row['event_id'] != event_id:
-            return None, False, 'EVIDENCE_EVENT_MISMATCH'
-        if expected_config_rev and row['config_rev'] and row['config_rev'] != expected_config_rev:
-            return None, False, 'EVIDENCE_CONFIG_REV_MISMATCH'
+        if not event_id or not row['event_id']:
+            return dict(row), False, 'MISSING_EVENT_BINDING'
+        if row['event_id'] != event_id:
+            return dict(row), False, 'EVIDENCE_EVENT_MISMATCH'
+        if not expected_config_rev or not row['config_rev']:
+            return dict(row), False, 'MISSING_CONFIG_REV'
+        if row['config_rev'] != expected_config_rev:
+            return dict(row), False, 'EVIDENCE_CONFIG_REV_MISMATCH'
+        if not row['roi_id'] or row['roi_id'] != f'{panel_id}-ROI':
+            return dict(row), False, 'EVIDENCE_ROI_MISMATCH'
         if row['quality'] != 'valid':
             return dict(row), False, f'EVIDENCE_QUALITY_{str(row["quality"]).upper()}'
+        # Enforce capture freshness
+        try:
+            age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(row['created_at'].replace('Z', '+00:00'))).total_seconds()
+            if age < -5 or age > max_age_seconds:
+                return dict(row), False, 'EVIDENCE_STALE'
+        except (ValueError, TypeError, AttributeError):
+            return dict(row), False, 'EVIDENCE_INVALID_TIMESTAMP'
         human_reviewed = bool(row['reviewed_by'] and row['reviewed_at'])
         model_evaluated = False
         if row['model_version']:
@@ -561,6 +601,59 @@ class Store:
     def simulation(self, run_id=None):
         with self.lock, self.connection:
             return self.workflow.snapshot(run_id=run_id)
+
+    # ── Simulation Lab Persistence ────────────────────────────────────────────
+    def save_sim_lab_run(self, run_id, scenario, seed, state, virtual_time_utc, step_index,
+                         total_steps, config, checkpoint=None, result=None, ground_truth=None):
+        stamp = utc()
+        with self.lock, self.connection:
+            self.connection.execute(
+                'INSERT INTO sim_lab_runs(run_id,scenario,seed,state,virtual_time_utc,step_index,total_steps,'
+                'config_json,checkpoint_json,result_json,ground_truth_json,created_at,updated_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) '
+                'ON CONFLICT(run_id) DO UPDATE SET state=excluded.state, virtual_time_utc=excluded.virtual_time_utc, '
+                'step_index=excluded.step_index, total_steps=excluded.total_steps, '
+                'checkpoint_json=excluded.checkpoint_json, result_json=excluded.result_json, '
+                'ground_truth_json=excluded.ground_truth_json, updated_at=excluded.updated_at',
+                (
+                    run_id, scenario, int(seed), state, virtual_time_utc, int(step_index), int(total_steps),
+                    json.dumps(config),
+                    json.dumps(checkpoint) if checkpoint is not None else None,
+                    json.dumps(result) if result is not None else None,
+                    json.dumps(ground_truth) if ground_truth is not None else None,
+                    stamp, stamp,
+                ),
+            )
+
+    def list_sim_lab_runs(self, limit=50):
+        limit = max(1, min(200, int(limit)))
+        with self.lock:
+            rows = self.connection.execute(
+                'SELECT run_id,scenario,seed,state,virtual_time_utc,step_index,total_steps,config_json,result_json,created_at,updated_at '
+                'FROM sim_lab_runs ORDER BY updated_at DESC LIMIT ?',
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d['config'] = json.loads(d.pop('config_json'))
+            d['result'] = json.loads(d.pop('result_json') or 'null')
+            out.append(d)
+        return out
+
+    def get_sim_lab_run(self, run_id, include_ground_truth=False):
+        with self.lock:
+            row = self.connection.execute('SELECT * FROM sim_lab_runs WHERE run_id=?', (run_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d['config'] = json.loads(d.pop('config_json'))
+        d['checkpoint'] = json.loads(d.pop('checkpoint_json') or 'null')
+        d['result'] = json.loads(d.pop('result_json') or 'null')
+        gt = json.loads(d.pop('ground_truth_json') or 'null')
+        if include_ground_truth:
+            d['ground_truth'] = gt
+        return d
 
     def _latest_panels_by_origin(self, origin=None):
         """Query the latest panel.telemetry per panel directly via SQL (no 600-row truncation)."""

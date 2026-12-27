@@ -49,7 +49,11 @@ class Scenario:
                   model_version='SIM-FIXTURE-NO-MODEL',score=None,**{'class':label})
 
     def pause(self):
-        if self.interval:time.sleep(self.interval)
+        if self.interval:
+            time.sleep(self.interval)
+        else:
+            # Ensure Windows UTC clock ticks past previous state transition timestamp
+            time.sleep(0.005)
 
     def job(self):
         return next((x for x in self.snapshot()['jobs'] if x['run_id']==self.run),None)

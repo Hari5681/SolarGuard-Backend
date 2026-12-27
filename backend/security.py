@@ -18,10 +18,11 @@ ROLE_PERMISSIONS = {
     'admin': {
         'read', 'maintenance:create', 'fault:state', 'ai:fuse', 'evidence:upload',
         'notification:ack', 'report:export', 'user:manage', 'device:manage', 'audit:read',
+        'simulation:manage',
     },
     'operator': {
         'read', 'maintenance:create', 'fault:state', 'ai:fuse', 'evidence:upload',
-        'notification:ack', 'report:export',
+        'notification:ack', 'report:export', 'simulation:manage',
     },
     'technician': {
         'read', 'maintenance:create', 'fault:state', 'evidence:upload', 'notification:ack', 'report:export',

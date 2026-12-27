@@ -41,7 +41,7 @@ class StageARegressionTests(unittest.TestCase):
 
     # Issue #1: Default operational view strictly isolated by origin
     def test_issue1_default_overview_never_overwritten_by_simulation_or_replay(self):
-        self.assertEqual(self.store.schema_version, 3)
+        self.assertEqual(self.store.schema_version, 4)
         self._emit_panel_telemetry(1, 'SG-P01', 9.0, origin='device', boot_id='dev-1')
         self._emit_panel_telemetry(2, 'SG-P01', 2.0, origin='simulated', boot_id='sim-1')
         self._emit_panel_telemetry(3, 'SG-P01', 4.0, origin='replay', boot_id='rep-1')
@@ -77,6 +77,7 @@ class StageARegressionTests(unittest.TestCase):
             'SG-P02',
             {'storage_key': 'k1.png', 'sha256': 'a' * 64, 'mime_type': 'image/png', 'size_bytes': 12},
             event_id='EVT-1',
+            roi_id='SG-P02-ROI',
             quality='valid',
             vision_class='visible_soiling',
             model_version='SIM-FIXTURE-NO-MODEL',
@@ -186,7 +187,7 @@ class StageARegressionTests(unittest.TestCase):
         backup_database(self.store.connection, bak)
         restored = Store(bak)
         try:
-            self.assertEqual(restored.schema_version, 3)
+            self.assertEqual(restored.schema_version, 4)
             self.assertEqual(restored.faults('device')[0]['recurrence_count'], 2)
         finally:
             restored.connection.close()

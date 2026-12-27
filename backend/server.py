@@ -18,6 +18,8 @@ from backend.database import SCHEMA_VERSION
 from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
 from backend.security import RateLimiter, has_permission, validate_image_upload
+from simulator.lab.runner import SimulationRunner
+from simulator.lab.scenarios import list_scenarios
 
 ROOT = Path(__file__).resolve().parents[1]
 OPENAPI_PATH = ROOT / 'protocol' / 'openapi.json'
@@ -186,6 +188,25 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return self.send(200, OPENAPI_PATH.read_bytes(), 'application/json')
                 return self.send(404, {'error': 'OpenAPI specification not found'})
 
+            if path == '/api/v1/simulation/scenarios':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'scenarios': list_scenarios()})
+
+            if path == '/api/v1/simulation/runs':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'runs': store.list_sim_lab_runs()})
+
+            if path.startswith('/api/v1/simulation/runs/'):
+                if not self.auth_user('read'):
+                    return
+                run_id = path[len('/api/v1/simulation/runs/'):].strip('/')
+                rec = store.get_sim_lab_run(run_id, include_ground_truth=False)
+                if not rec:
+                    return self.send(404, {'error': 'Simulation run not found'})
+                return self.send(200, rec)
+
             if path == '/api/v1/sim/jobs':
                 dev = self.auth_device()
                 if not dev:
@@ -332,6 +353,71 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 store.log_security('command.actuation', 'denied', actor=user['user_id'], resource='/api/v1/command', detail='HARDWARE_ACTUATION_DISABLED')
                 return self.send(403, {'accepted': False, 'reason': 'HARDWARE_ACTUATION_DISABLED'})
+
+            # Simulation lab management endpoints (completely separate from physical device controls)
+            if path == '/api/v1/simulation/runs' or (path.startswith('/api/v1/simulation/runs/') and path.endswith('/control')):
+                user = self.auth_user('simulation:manage')
+                if not user:
+                    return
+                try:
+                    body = self.receive()
+                    if path == '/api/v1/simulation/runs':
+                        scenario_name = body.get('scenario', 'healthy')
+                        seed = int(body.get('seed', 42))
+                        speed = float(body.get('speed', 1.0))
+                        auto_run = bool(body.get('auto_run', True))
+                        runner = SimulationRunner(scenario=scenario_name, seed=seed, speed=speed)
+                        result = runner.run_all() if auto_run else runner.result_summary()
+                        store.save_sim_lab_run(
+                            run_id=runner.run_id,
+                            scenario=runner.scenario_name,
+                            seed=runner.seed,
+                            state=runner.state,
+                            virtual_time_utc=runner.clock.now_iso(),
+                            step_index=runner.step_index,
+                            total_steps=runner.total_steps,
+                            config={'speed': speed, 'auto_run': auto_run, 'manifest': runner.manifest},
+                            checkpoint=runner.checkpoint(),
+                            result=result,
+                            ground_truth=runner.ground_truth_log,
+                        )
+                        store.log_security('sim.run.create', 'allowed', actor=user['user_id'], resource=runner.run_id, detail=f'scenario={scenario_name} seed={seed}')
+                        return self.send(201, result)
+                    # Control endpoint: /api/v1/simulation/runs/<run_id>/control
+                    run_id = path[len('/api/v1/simulation/runs/'):-len('/control')].strip('/')
+                    action = body.get('action')
+                    rec = store.get_sim_lab_run(run_id, include_ground_truth=True)
+                    if not rec or not rec.get('checkpoint'):
+                        return self.send(404, {'error': 'Simulation run not found'})
+                    runner = SimulationRunner.from_checkpoint(rec['checkpoint'])
+                    if action == 'pause':
+                        runner.pause()
+                    elif action == 'resume':
+                        runner.resume()
+                    elif action == 'reset':
+                        runner.reset()
+                    elif action == 'step':
+                        runner.resume()
+                        runner.step()
+                    else:
+                        raise InvalidEvent('Invalid action (use pause, resume, reset, or step)')
+                    result = runner.result_summary()
+                    store.save_sim_lab_run(
+                        run_id=runner.run_id,
+                        scenario=runner.scenario_name,
+                        seed=runner.seed,
+                        state=runner.state,
+                        virtual_time_utc=runner.clock.now_iso(),
+                        step_index=runner.step_index,
+                        total_steps=runner.total_steps,
+                        config=rec['config'],
+                        checkpoint=runner.checkpoint(),
+                        result=result,
+                        ground_truth=runner.ground_truth_log,
+                    )
+                    return self.send(200, result)
+                except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
+                    return self.send(422, {'error': str(exc)})
 
             # Permission-mapped operator endpoints
             perm_map = {

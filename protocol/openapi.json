@@ -236,6 +236,39 @@
         "responses": { "200": { "description": "Acknowledgement result" } }
       }
     },
+    "/api/v1/simulation/scenarios": {
+      "get": {
+        "summary": "List deterministic simulation laboratory scenario manifests",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Scenario manifests" } }
+      }
+    },
+    "/api/v1/simulation/runs": {
+      "get": {
+        "summary": "List persisted simulation laboratory runs",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Simulation runs" } }
+      },
+      "post": {
+        "summary": "Create and optionally execute a seeded simulation scenario run (admin/operator)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "201": { "description": "Simulation run summary" }, "403": { "description": "simulation:manage permission required" } }
+      }
+    },
+    "/api/v1/simulation/runs/{run_id}": {
+      "get": {
+        "summary": "Fetch simulation run status, checkpoint, and results (excludes hidden ground truth)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Run details" }, "404": { "description": "Not found" } }
+      }
+    },
+    "/api/v1/simulation/runs/{run_id}/control": {
+      "post": {
+        "summary": "Control simulation run lifecycle (pause, resume, reset, step)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Updated run summary" }, "422": { "description": "Invalid action" } }
+      }
+    },
     "/api/v1/sim/jobs": {
       "get": {
         "summary": "Simulated job queue and audit (device/sim bearer only; not physical commands)",
