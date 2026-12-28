@@ -1,19 +1,39 @@
 """E06/E07/E08 — Explainable multimodal AI evidence-fusion engine.
 
-Combines electrical evidence, camera evidence, data quality, common-cause irradiance
-drops, and critical fault interlocks. AI recommends an action; it NEVER directly
-issues physical motor or charging commands.
+Stage A trust policy:
+- Combines electrical evidence, TRUSTED vision evidence, data quality, common-cause
+  irradiance drops, and critical fault interlocks.
+- Arbitrary inline vision metadata is NEVER trusted as confirmed inspection evidence.
+- Trusted vision evidence requires stored evidence verified by either an evaluated
+  registered model OR an explicit human inspection record.
+- AI recommends an action; it NEVER directly issues physical motor or charging commands.
 """
 import datetime as dt
 import json
 import uuid
 
-FUSION_VERSION = 'fusion-rules-v1.0'
+FUSION_VERSION = 'fusion-rules-v1.3'
+
+RECOMMENDATION_LABELS = {
+    'monitor': 'Continue monitoring',
+    'investigate_irradiance': 'Continue monitoring',
+    'sensor_investigation': 'Request inspection',
+    'unknown_no_dispatch': 'Request inspection',
+    'reinspection_required': 'Request inspection',
+    'cleaning_candidate': 'Recommend cleaning',
+    'investigate_shading': 'Investigate shading',
+    'manual_electrical_inspection': 'Investigate electrical faults',
+    'manual_inspection': 'Request manual maintenance',
+    'manual_damage_inspection': 'Request manual maintenance',
+    'immediate_alarm_inhibit': 'Raise a critical safety alert',
+}
 
 
 def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='valid',
-                  common_cause=False, critical_fault=False, data_origin='simulated', event_id=None):
-    """Apply the SolarGuard evidence fusion matrix with conservative abstention."""
+                  common_cause=False, critical_fault=False, data_origin='device',
+                  event_id=None, vision_trusted=True, vision_trust_reason=None,
+                  recent_fault_count=0, last_clean_failed=False):
+    """Apply the SolarGuard evidence fusion matrix with strict trust gating & abstention."""
     vision_class = (vision_event or {}).get('class', 'unknown')
     vision_quality = (vision_event or {}).get('quality', 'unknown')
     model_version = (vision_event or {}).get('model_version')
@@ -22,6 +42,12 @@ def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='
         evidence_refs.append(event_id)
     if (vision_event or {}).get('evidence_id'):
         evidence_refs.append(vision_event['evidence_id'])
+
+    reason_codes = []
+    if not vision_trusted:
+        reason_codes.append(vision_trust_reason or 'UNTRUSTED_VISION_EVIDENCE')
+        vision_quality = 'unknown'
+        vision_class = 'unknown'
 
     if critical_fault:
         decision = ('critical_safety_fault', 'low', 'critical', 'immediate_alarm_inhibit',
@@ -36,18 +62,23 @@ def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='
         decision = ('normal', 'low', 'info', 'monitor',
                     'Electrical output is within expected range.')
     elif electrical_status == 'persistent_anomaly':
-        if vision_quality != 'valid' or vision_class == 'unknown':
-            decision = ('unknown_insufficient_evidence', 'high', 'warning', 'unknown_no_dispatch',
-                        f'Vision evidence is unavailable/unreliable (quality={vision_quality}, class={vision_class}).')
+        if last_clean_failed:
+            decision = ('post_clean_unresolved', 'medium', 'warning', 'manual_inspection',
+                        'Previous cleaning did not resolve deficit; escalate instead of re-cleaning.')
+        elif not vision_trusted or vision_quality != 'valid' or vision_class == 'unknown':
+            extra = f' Trust check: {vision_trust_reason}.' if vision_trust_reason else ''
+            act = 'reinspection_required' if recent_fault_count >= 2 else 'unknown_no_dispatch'
+            decision = ('unknown_insufficient_evidence', 'high', 'warning', act,
+                        f'Vision evidence is unavailable/unreliable (quality={vision_quality}, class={vision_class}).{extra}')
         elif vision_class == 'visible_soiling':
             decision = ('confirmed_visible_soiling', 'medium', 'warning', 'cleaning_candidate',
-                        'Persistent electrical deficit corroborated by visible soiling.')
-        elif vision_class == 'shade':
+                        'Persistent electrical deficit corroborated by trusted visible soiling evidence.')
+        elif vision_class in ('shade', 'shading'):
             decision = ('partial_shading', 'medium', 'warning', 'investigate_shading',
                         'Persistent deficit appears consistent with shading; cleaning not indicated.')
-        elif vision_class == 'obstruction':
-            decision = ('obstruction', 'medium', 'warning', 'manual_inspection',
-                        'Visible obstruction detected; manual clearance required.')
+        elif vision_class in ('obstruction', 'visible_debris'):
+            decision = ('obstruction_or_debris', 'medium', 'warning', 'manual_inspection',
+                        'Visible obstruction/debris detected; manual clearance required.')
         elif vision_class == 'visible_damage':
             decision = ('visible_damage', 'low', 'critical', 'manual_damage_inspection',
                         'Visible surface damage detected; inhibit cleaning and inspect manually.')
@@ -68,10 +99,13 @@ def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='
         'event_id': event_id,
         'detector_version': FUSION_VERSION,
         'model_version': model_version,
+        'vision_trusted': bool(vision_trusted),
+        'reason_codes': reason_codes,
         'fault_category': category,
         'uncertainty': uncertainty,
         'severity': severity,
         'recommended_action': action,
+        'recommendation_label': RECOMMENDATION_LABELS.get(action, 'Request inspection'),
         'reason': reason,
         'evidence_refs': evidence_refs,
         'data_origin': data_origin,

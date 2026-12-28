@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.2.0",
+    "version": "0.4.0",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -25,7 +25,9 @@
       "get": {
         "summary": "Liveness and schema health check",
         "responses": {
-          "200": { "description": "Backend healthy; includes api_version, schema_version, hardware_actuation_enabled=false" }
+          "200": {
+            "description": "Backend healthy; includes api_version, schema_version, hardware_actuation_enabled=false"
+          }
         }
       }
     },
@@ -33,225 +35,844 @@
       "get": {
         "summary": "API contract and policy metadata",
         "responses": {
-          "200": { "description": "API version, contract version, bind policy, supported origins" }
+          "200": {
+            "description": "API version, contract version, bind policy, supported origins"
+          }
         }
       }
     },
     "/api/v1/openapi.json": {
       "get": {
         "summary": "Machine-readable OpenAPI 3.1 specification",
-        "responses": { "200": { "description": "OpenAPI JSON" } }
+        "responses": {
+          "200": {
+            "description": "OpenAPI JSON"
+          }
+        }
       }
     },
     "/api/v1/auth/login": {
       "post": {
         "summary": "Authenticate user with username/password (scrypt) and receive expiring session token",
         "responses": {
-          "200": { "description": "Session token issued" },
-          "401": { "description": "Invalid credentials" }
+          "200": {
+            "description": "Session token issued"
+          },
+          "401": {
+            "description": "Invalid credentials"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "summary": "Return currently authenticated user identity and role",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current user profile"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          }
         }
       }
     },
     "/api/v1/auth/logout": {
       "post": {
         "summary": "Revoke active bearer session token",
-        "responses": { "200": { "description": "Revocation result" } }
+        "responses": {
+          "200": {
+            "description": "Revocation result"
+          }
+        }
       }
     },
     "/api/v1/users": {
       "post": {
         "summary": "Create user account (admin role required)",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "responses": {
-          "201": { "description": "User created" },
-          "403": { "description": "Insufficient role permission" },
-          "422": { "description": "Validation error or duplicate username" }
+          "201": {
+            "description": "User created"
+          },
+          "403": {
+            "description": "Insufficient role permission"
+          },
+          "422": {
+            "description": "Validation error or duplicate username"
+          }
         }
       }
     },
     "/api/v1/devices": {
       "get": {
         "summary": "List registered devices and connectivity status",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Device registry list" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Device registry list"
+          }
+        }
       }
     },
     "/api/v1/devices/enroll": {
       "post": {
         "summary": "Enroll device and issue node/origin-bound credential (admin only)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "201": { "description": "Device credential issued (raw token returned once)" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Device credential issued (raw token returned once)"
+          }
+        }
       }
     },
     "/api/v1/devices/rotate": {
       "post": {
         "summary": "Rotate device credential and revoke previous token (admin only)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "New credential issued" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "New credential issued"
+          }
+        }
       }
     },
     "/api/v1/devices/revoke": {
       "post": {
         "summary": "Revoke specific device credential (admin only)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Revocation result" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revocation result"
+          }
+        }
       }
     },
     "/api/v1/panels": {
       "get": {
         "summary": "List canonical panels (SG-P01, SG-P02, SG-P03) and configuration revisions",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Panel registry" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Panel registry"
+          }
+        }
       }
     },
     "/api/v1/ingest": {
       "post": {
         "summary": "Ingest canonical SolarGuard v0.1 event envelope",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "responses": {
-          "200": { "description": "accepted/duplicate/received_at" },
-          "401": { "description": "Invalid device credential" },
-          "422": { "description": "Schema/validation/spoofing/sequence error" }
+          "200": {
+            "description": "accepted/duplicate/received_at"
+          },
+          "401": {
+            "description": "Invalid device credential"
+          },
+          "422": {
+            "description": "Schema/validation/spoofing/sequence error"
+          }
         }
       }
     },
     "/api/v1/status": {
       "get": {
         "summary": "System overview with origin isolation, connectivity, common-cause check, and simulated jobs",
-        "security": [{ "bearerAuth": [] }],
-        "parameters": [
-          { "name": "origin", "in": "query", "schema": { "enum": ["device", "simulated", "replay", "all"] } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
         ],
-        "responses": { "200": { "description": "Overview payload" } }
+        "parameters": [
+          {
+            "name": "origin",
+            "in": "query",
+            "schema": {
+              "enum": [
+                "device",
+                "simulated",
+                "replay",
+                "all"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Overview payload"
+          }
+        }
       }
     },
     "/api/v1/events": {
       "get": {
         "summary": "Server-Sent Events (SSE) snapshot stream for web and mobile clients",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "text/event-stream payload" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream payload"
+          }
+        }
+      }
+    },
+    "/api/v1/events/stream": {
+      "get": {
+        "summary": "Continuous authenticated Server-Sent Events (SSE) stream (bounded interval/max_events)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Streaming text/event-stream"
+          }
+        }
       }
     },
     "/api/v1/history": {
       "get": {
         "summary": "Bounded event history with optional type, origin, and limit filtering",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "List of event rows" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List of event rows"
+          }
+        }
       }
     },
     "/api/v1/energy/summary": {
       "get": {
         "summary": "Hourly/daily/weekly/monthly per-panel energy & normalized deficit summary",
-        "security": [{ "bearerAuth": [] }],
-        "parameters": [
-          { "name": "origin", "in": "query", "schema": { "enum": ["device", "simulated", "replay", "all"] } },
-          { "name": "bucket", "in": "query", "schema": { "enum": ["hourly", "daily", "weekly", "monthly"] } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
         ],
-        "responses": { "200": { "description": "Energy summary" } }
+        "parameters": [
+          {
+            "name": "origin",
+            "in": "query",
+            "schema": {
+              "enum": [
+                "device",
+                "simulated",
+                "replay",
+                "all"
+              ]
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "schema": {
+              "enum": [
+                "hourly",
+                "daily",
+                "weekly",
+                "monthly"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Energy summary"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/classes": {
+      "get": {
+        "summary": "Canonical visual classification labels",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "6 class labels"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/roi-config": {
+      "get": {
+        "summary": "SG-P01..SG-P03 ROI config and camera calibration status",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ROI configuration"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/candidates": {
+      "get": {
+        "summary": "Lightweight CPU CV model architecture comparison",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Candidate architectures"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/dataset/validate": {
+      "post": {
+        "summary": "Validate dataset manifest, duplicates, class balance and session leakage",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Validation report"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/evaluate": {
+      "post": {
+        "summary": "Evaluate predictions (confusion matrix, precision/recall/F1, false-clean & abstention)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Evaluation report"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/infer": {
+      "post": {
+        "summary": "Inference entry point (returns NO_TRAINED_VISION_MODEL_INSTALLED until verified model exists)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Abstention or prediction"
+          }
+        }
+      }
+    },
+    "/api/v1/evidence": {
+      "get": {
+        "summary": "List stored camera evidence metadata (RBAC read)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Evidence metadata list"
+          }
+        }
       }
     },
     "/api/v1/ai/models": {
       "get": {
         "summary": "Registered AI models and honest evaluation status",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Model registry" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Model registry"
+          }
+        }
       }
     },
     "/api/v1/ai/decisions": {
       "get": {
         "summary": "Explainable multimodal AI decision audit history",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "AI decisions list" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "AI decisions list"
+          }
+        }
       }
     },
     "/api/v1/ai/fuse": {
       "post": {
         "summary": "Run explainable multimodal evidence fusion for a panel (never authorizes physical actuation)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Fusion diagnostics, common-cause check, and persisted decision" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fusion diagnostics, common-cause check, and persisted decision"
+          }
+        }
+      }
+    },
+    "/api/v1/evidence/{evidence_id}/image": {
+      "get": {
+        "summary": "Retrieve persisted image bytes for stored evidence (RBAC read, path-traversal guarded)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Image bytes"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/v1/evidence/review": {
+      "post": {
+        "summary": "Explicitly record a human inspection label on a stored evidence item",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated evidence record with reviewed_by and reviewed_at"
+          },
+          "422": {
+            "description": "Invalid class, quality, or missing evidence_id"
+          }
+        }
       }
     },
     "/api/v1/evidence/upload": {
       "post": {
         "summary": "Validate and record PNG/JPEG camera evidence (magic bytes, size cap, SHA-256)",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "responses": {
-          "201": { "description": "Evidence metadata recorded" },
-          "422": { "description": "Invalid image format or size" }
+          "201": {
+            "description": "Evidence metadata recorded"
+          },
+          "422": {
+            "description": "Invalid image format or size"
+          }
         }
       }
     },
     "/api/v1/fault/state": {
       "post": {
         "summary": "Update fault lifecycle state (recorded in fault_audit; ack does not resolve)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Updated" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated"
+          }
+        }
       }
     },
     "/api/v1/audit/faults": {
       "get": {
         "summary": "Immutable fault transition audit trail",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Fault audit rows" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fault audit rows"
+          }
+        }
       }
     },
     "/api/v1/audit/security": {
       "get": {
         "summary": "Security audit trail (admin only)",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "responses": {
-          "200": { "description": "Security audit rows" },
-          "403": { "description": "Admin role required" }
+          "200": {
+            "description": "Security audit rows"
+          },
+          "403": {
+            "description": "Admin role required"
+          }
         }
       }
     },
     "/api/v1/maintenance": {
       "post": {
         "summary": "Create manual maintenance ticket (validates optional fault_id/panel_id match)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "201": { "description": "Ticket ID" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Ticket ID"
+          }
+        }
       }
     },
     "/api/v1/notifications": {
       "get": {
         "summary": "List persistent in-app notifications",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Notifications list" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Notifications list"
+          }
+        }
       }
     },
     "/api/v1/notifications/ack": {
       "post": {
         "summary": "Acknowledge notification (does not resolve underlying fault)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Acknowledgement result" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Acknowledgement result"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/benchmarks": {
+      "get": {
+        "summary": "List persisted 4-policy synthetic benchmark runs",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Benchmark list"
+          }
+        }
+      },
+      "post": {
+        "summary": "Run paired 4-policy synthetic benchmark (admin/operator)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Benchmark report with aggregates and rows"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/benchmarks/{bench_id}": {
+      "get": {
+        "summary": "Get full JSON report for a benchmark run",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Benchmark JSON report"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/benchmarks/{bench_id}/export.csv": {
+      "get": {
+        "summary": "Export formula-safe CSV for a benchmark run",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/csv attachment"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/scenarios": {
+      "get": {
+        "summary": "List deterministic simulation laboratory scenario manifests",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Scenario manifests"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/runs": {
+      "get": {
+        "summary": "List persisted simulation laboratory runs",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Simulation runs"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create and optionally execute a seeded simulation scenario run (admin/operator)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Simulation run summary"
+          },
+          "403": {
+            "description": "simulation:manage permission required"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/runs/{run_id}": {
+      "get": {
+        "summary": "Fetch simulation run status, checkpoint, and results (excludes hidden ground truth)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Run details"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/runs/{run_id}/control": {
+      "post": {
+        "summary": "Control simulation run lifecycle (pause, resume, reset, step)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated run summary"
+          },
+          "422": {
+            "description": "Invalid action"
+          }
+        }
       }
     },
     "/api/v1/sim/jobs": {
       "get": {
         "summary": "Simulated job queue and audit (device/sim bearer only; not physical commands)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "Simulation jobs and audit" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Simulation jobs and audit"
+          }
+        }
       }
     },
     "/api/v1/export.csv": {
       "get": {
         "summary": "Formula-injection-safe CSV event export",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "text/csv attachment" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/csv attachment"
+          }
+        }
       }
     },
     "/api/v1/reports/summary.pdf": {
       "get": {
         "summary": "Server-generated PDF 1.4 summary report",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "200": { "description": "application/pdf attachment" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "application/pdf attachment"
+          }
+        }
       }
     },
     "/api/v1/command": {
       "post": {
         "summary": "Physical motor/charging actuation endpoint (HARD-DISABLED)",
-        "security": [{ "bearerAuth": [] }],
-        "responses": { "403": { "description": "HARDWARE_ACTUATION_DISABLED" } }
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "403": {
+            "description": "HARDWARE_ACTUATION_DISABLED"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/pipeline-status": {
+      "get": {
+        "summary": "Report optional local CPU ML/CV library availability and MobileNetV3-Small readiness",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dependency and pipeline readiness status"
+          }
+        }
+      }
+    },
+    "/api/v1/analytics/predictive": {
+      "get": {
+        "summary": "Statistical degradation trends, fault recurrence, and cleaning worthwhileness summary",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "origin",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "device",
+                "simulated",
+                "replay"
+              ]
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-panel statistical predictive summary"
+          }
+        }
       }
     }
   }

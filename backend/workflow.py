@@ -57,7 +57,12 @@ class Workflow:
             return False
         return fresh(e) and 0 <= recv_age <= 15
 
-    def active(self):
+    def active(self, run=None):
+        if run:
+            return self.db.execute(
+                'SELECT * FROM sim_jobs WHERE run_id=? AND state IN (?,?,?,?,?)',
+                (run, *ACTIVE),
+            ).fetchall()
         return self.db.execute('SELECT * FROM sim_jobs WHERE state IN (?,?,?,?,?)', ACTIVE).fetchall()
 
     def audit(self, run, fault, job, state, reason):
@@ -169,7 +174,7 @@ class Workflow:
             reason = 'VISION_NOT_CONFIRMED_CLEANABLE'
         elif not before or before['power_w'] / before['expected_power_w'] > 0.8:
             reason = 'ELECTRICAL_EVIDENCE_INSUFFICIENT'
-        elif self.active():
+        elif self.active(run=run):
             reason = 'JOB_ALREADY_ACTIVE'
         elif self.db.execute("SELECT 1 FROM sim_jobs WHERE run_id=? AND state='escalated'", (run,)).fetchone():
             reason = 'RUN_RECONCILIATION_REQUIRED'
@@ -254,10 +259,16 @@ class Workflow:
                 ok = comparable and delta >= 0.15 and after['power_w'] / after['expected_power_w'] >= 0.9
                 self.change(j, 'verified' if ok else 'escalated', 'SIM_RECOVERY_CONFIRMED' if ok else 'RECOVERY_NOT_CONFIRMED', after)
 
-    def snapshot(self):
+    def snapshot(self, run_id=None):
         self.expire()
         jobs = []
-        for r in self.db.execute('SELECT * FROM sim_jobs ORDER BY created_at DESC LIMIT 100'):
+        if run_id:
+            job_rows = self.db.execute('SELECT * FROM sim_jobs WHERE run_id=? ORDER BY created_at DESC LIMIT 100', (run_id,))
+            audit_rows = self.db.execute('SELECT * FROM sim_audit WHERE run_id=? ORDER BY id DESC LIMIT 100', (run_id,))
+        else:
+            job_rows = self.db.execute('SELECT * FROM sim_jobs ORDER BY created_at DESC LIMIT 100')
+            audit_rows = self.db.execute('SELECT * FROM sim_audit ORDER BY id DESC LIMIT 100')
+        for r in job_rows:
             j = dict(r)
             j['before'] = json.loads(j.pop('before_json'))
             j['after'] = json.loads(j.pop('after_json') or 'null')
@@ -271,5 +282,5 @@ class Workflow:
             jobs.append(j)
         return {
             'jobs': jobs,
-            'audit': [dict(r) for r in self.db.execute('SELECT * FROM sim_audit ORDER BY id DESC LIMIT 100')],
+            'audit': [dict(r) for r in audit_rows],
         }
