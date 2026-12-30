@@ -10,8 +10,24 @@ from pathlib import Path
 
 from ai import VISION_CLASSES
 
-BASELINE_VERSION = 'classical-rgb-v1.0'
+BASELINE_VERSION = 'classical-rgb-v1.1'
+PREPROCESS_VERSION = 'rgb-roi-resize-256-v1'
+PREPROCESS_SIZE = (256, 256)
 FORBIDDEN_EXTS = ('.pkl', '.pickle', '.joblib', '.dill', '.marshal')
+
+
+def preprocess_frame(frame_bgr):
+    """Canonical preprocessing shared identically between training AND inference."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    if frame_bgr is None:
+        return None
+    h, w = frame_bgr.shape[:2]
+    if h < 16 or w < 16:
+        raise ValueError(f'Frame too small for preprocessing ({w}x{h}; min 16x16)')
+    return cv2.resize(frame_bgr, PREPROCESS_SIZE, interpolation=cv2.INTER_AREA)
 
 
 def extract_classical_features(frame_bgr):
@@ -21,14 +37,16 @@ def extract_classical_features(frame_bgr):
         import numpy as np
     except ImportError:
         return {'ok': False, 'reason': 'OPTIONAL_AI_DEPS_MISSING'}
-    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    proc = preprocess_frame(frame_bgr)
+    hsv = cv2.cvtColor(proc, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(proc, cv2.COLOR_BGR2GRAY)
     return {
         'ok': True,
+        'preprocess_version': PREPROCESS_VERSION,
         'features': {
-            'mean_r': float(np.mean(frame_bgr[:, :, 2])),
-            'mean_g': float(np.mean(frame_bgr[:, :, 1])),
-            'mean_b': float(np.mean(frame_bgr[:, :, 0])),
+            'mean_r': float(np.mean(proc[:, :, 2])),
+            'mean_g': float(np.mean(proc[:, :, 1])),
+            'mean_b': float(np.mean(proc[:, :, 0])),
             'mean_sat': float(np.mean(hsv[:, :, 1])),
             'mean_val': float(np.mean(hsv[:, :, 2])),
             'std_val': float(np.std(hsv[:, :, 2])),
@@ -91,6 +109,7 @@ def train_centroid_baseline(feature_samples):
         'ok': True,
         'format': 'solarguard-json-prototype-v1',
         'model_version': BASELINE_VERSION,
+        'preprocess_version': PREPROCESS_VERSION,
         'class_counts': {k: len(v) for k, v in sorted(grouped.items())},
         'prototypes': prototypes,
     }

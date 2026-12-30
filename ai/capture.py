@@ -25,23 +25,32 @@ def get_roi_config():
     return DEFAULT_ROI_CONFIG
 
 
-def crop_roi(frame_bgr, roi):
-    """Safely clamp and crop a panel ROI dict {x,y,w,h} from a BGR OpenCV frame."""
-    if frame_bgr is None or not isinstance(roi, dict):
+def validate_and_crop_roi(frame_bgr, roi):
+    """Strictly validate ROI bounds {x,y,w,h} and crop; rejects invalid/out-of-bounds ROIs."""
+    if frame_bgr is None:
+        raise ValueError('No frame supplied for ROI validation')
+    if roi is None:
         return frame_bgr
+    if not isinstance(roi, dict):
+        raise ValueError('ROI must be an object with integer x, y, w, h')
     h_img, w_img = frame_bgr.shape[:2]
-    try:
-        x = max(0, min(w_img - 1, int(roi.get('x', 0))))
-        y = max(0, min(h_img - 1, int(roi.get('y', 0))))
-        w = max(1, int(roi.get('w', w_img - x)))
-        h = max(1, int(roi.get('h', h_img - y)))
-    except (ValueError, TypeError):
-        return frame_bgr
-    x2 = min(w_img, x + w)
-    y2 = min(h_img, y + h)
-    if x2 - x < 16 or y2 - y < 16:
-        return frame_bgr
-    return frame_bgr[y:y2, x:x2]
+    for key in ('x', 'y', 'w', 'h'):
+        val = roi.get(key)
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f'ROI.{key} must be an integer')
+    x, y, w, h = roi['x'], roi['y'], roi['w'], roi['h']
+    if x < 0 or y < 0:
+        raise ValueError(f'ROI origin cannot be negative ({x},{y})')
+    if w < 16 or h < 16:
+        raise ValueError(f'ROI dimensions too small ({w}x{h}; min 16x16)')
+    if x + w > w_img or y + h > h_img:
+        raise ValueError(f'ROI ({x},{y},{w},{h}) exceeds image bounds ({w_img}x{h_img})')
+    return frame_bgr[y:y + h, x:x + w]
+
+
+def crop_roi(frame_bgr, roi):
+    """Backward-compatible wrapper enforcing strict ROI bounds validation."""
+    return validate_and_crop_roi(frame_bgr, roi)
 
 
 def _open_capture(cv2, idx):

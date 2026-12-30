@@ -419,7 +419,12 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             if path == '/api/v1/ai/models':
                 if not self.auth_user('read'):
                     return
-                return self.send(200, {'models': store.models()})
+                return self.send(200, {'models': store.models(), 'active': store.get_active_vision_model(), 'audit': store.list_model_audit()})
+
+            if path == '/api/v1/ai/inferences':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {'inferences': store.list_inferences(q.get('panel_id', [None])[0], origin=origin)})
 
             if path == '/api/v1/ai/decisions':
                 if not self.auth_user('read'):
@@ -628,6 +633,9 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 '/api/v1/ai/dataset/label': 'evidence:upload',
                 '/api/v1/ai/dataset/split': 'ai:fuse',
                 '/api/v1/ai/camera/capture': 'evidence:upload',
+                '/api/v1/ai/models/register': 'model:manage',
+                '/api/v1/ai/models/activate': 'model:manage',
+                '/api/v1/ai/models/rollback': 'model:manage',
                 '/api/v1/ai/evaluate': 'ai:fuse',
                 '/api/v1/ai/infer': 'ai:fuse',
                 '/api/v1/evidence/upload': 'evidence:upload',
@@ -718,6 +726,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                             vision_class='unknown',
                             data_origin=body.get('data_origin', 'device'),
                             config_rev=body.get('config_rev', get_roi_config()['config_rev']),
+                            sim_run_id=body.get('sim_run_id'),
                         )
                     return self.send(200, {
                         'ok': True,
@@ -738,36 +747,99 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                         split=body.get('split', 'test'),
                         data_origin=body.get('data_origin', 'synthetic_fixture'),
                     ))
+                if path == '/api/v1/ai/models/register':
+                    models_dir = os.getenv('SOLARGUARD_MODELS_DIR') or str(ROOT / 'models_local')
+                    return self.send(201, store.register_vision_model(
+                        model_id=body.get('model_id'),
+                        version=body.get('version'),
+                        artifact_path=body.get('artifact_path', ''),
+                        sha256=body.get('sha256', ''),
+                        dataset_id=body.get('dataset_id'),
+                        eval_metrics=body.get('eval_metrics'),
+                        notes=body.get('notes', ''),
+                        actor=user['user_id'],
+                        models_dir=models_dir,
+                    ))
+                if path == '/api/v1/ai/models/activate':
+                    return self.send(200, store.activate_vision_model(
+                        model_id=body.get('model_id'),
+                        version=body.get('version'),
+                        actor=user['user_id'],
+                    ))
+                if path == '/api/v1/ai/models/rollback':
+                    return self.send(200, store.rollback_vision_model(
+                        model_id=body.get('model_id'),
+                        actor=user['user_id'],
+                    ))
                 if path == '/api/v1/ai/infer':
-                    raw_img = None
+                    # v0.5.1 Security: NEVER permit client-supplied artifact paths or hash overrides!
+                    forbidden_keys = {'artifact_path', 'expected_sha256', 'artifact', 'sha256'}
+                    if forbidden_keys.intersection(body.keys()):
+                        store.log_security('ai.infer.override_blocked', 'denied', actor=user['user_id'], detail='CLIENT_ARTIFACT_OVERRIDE_FORBIDDEN')
+                        return self.send(403, {'error': 'CLIENT_ARTIFACT_OVERRIDE_FORBIDDEN'})
+                    panel_id = body.get('panel_id')
+                    if panel_id not in PANELS:
+                        raise InvalidEvent('Invalid or missing panel_id')
+                    origin_val = body.get('data_origin', 'device')
+                    if origin_val not in ('device', 'simulated', 'replay'):
+                        raise InvalidEvent('Invalid data_origin')
                     ev_id = body.get('evidence_id')
-                    if body.get('data_base64'):
+                    sim_run = body.get('sim_run_id')
+                    exp_cfg = body.get('expected_config_rev')
+                    event_id = body.get('event_id')
+                    raw_img = None
+                    if ev_id:
+                        ev_rec, raw_img, ver_err = store.verify_evidence_for_inference(
+                            evidence_id=ev_id,
+                            panel_id=panel_id,
+                            data_origin=origin_val,
+                            expected_config_rev=exp_cfg,
+                            sim_run_id=sim_run,
+                        )
+                        if ver_err:
+                            abstained = {
+                                'panel_id': panel_id,
+                                'evidence_id': ev_id,
+                                'quality': 'unknown',
+                                'class': 'unknown',
+                                'uncertainty': 'high',
+                                'model_version': None,
+                                'inference_ms': 0.0,
+                                'reason_codes': [ver_err],
+                                'physical_actuation_authorized': False,
+                            }
+                            return self.send(200, store.record_inference(
+                                abstained, evidence_id=ev_id, event_id=event_id,
+                                config_rev=exp_cfg, data_origin=origin_val,
+                                sim_run_id=sim_run, actor=user['user_id'],
+                            ))
+                        event_id = event_id or ev_rec.get('event_id')
+                        exp_cfg = exp_cfg or ev_rec.get('config_rev')
+                    elif body.get('data_base64'):
                         raw_img = base64.b64decode(body['data_base64'], validate=True)
-                    elif ev_id and ev_dir:
-                        ev_rec = store.get_evidence(ev_id)
-                        if ev_rec and ev_rec.get('storage_key'):
-                            fp = (ev_dir / ev_rec['storage_key']).resolve()
-                            if fp.parent == ev_dir.resolve() and fp.is_file():
-                                raw_img = fp.read_bytes()
-                    reg_model = None
-                    for m in store.models():
-                        if m.get('kind') == 'vision' and m.get('status') == 'evaluated':
-                            try:
-                                meta_j = json.loads(m.get('metrics_json') or '{}')
-                            except ValueError:
-                                meta_j = {}
-                            if meta_j.get('artifact_path') and meta_j.get('sha256'):
-                                reg_model = dict(m, artifact_path=meta_j['artifact_path'], sha256=meta_j['sha256'])
-                                break
-                    return self.send(200, predict_panel_image(
+
+                    reg_model = store.get_active_vision_model(body.get('model_id'))
+                    # Enforce server-authorized MODELS_DIR boundary before loading artifact
+                    if reg_model:
+                        models_dir = Path(os.getenv('SOLARGUARD_MODELS_DIR') or str(ROOT / 'models_local')).resolve()
+                        ap = Path(reg_model.get('artifact_path') or '').resolve()
+                        if not str(ap).startswith(str(models_dir)):
+                            reg_model = None
+                    result = predict_panel_image(
                         image_bytes=raw_img,
-                        panel_id=body.get('panel_id'),
+                        panel_id=panel_id,
                         registered_model=reg_model,
-                        artifact_path=body.get('artifact_path'),
-                        expected_sha256=body.get('expected_sha256'),
                         evidence_id=ev_id,
                         roi=body.get('roi'),
-                    ))
+                    )
+                    persisted = store.record_inference(
+                        result, evidence_id=ev_id, event_id=event_id,
+                        config_rev=exp_cfg, data_origin=origin_val,
+                        sim_run_id=sim_run,
+                        model_id=reg_model['model_id'] if reg_model else None,
+                        actor=user['user_id'],
+                    )
+                    return self.send(200, persisted)
                 if path == '/api/v1/ai/fuse':
                     res = store.run_fusion(
                         body.get('panel_id'),
@@ -812,6 +884,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                         vision_class='unknown',
                         data_origin=origin_val,
                         config_rev=body.get('config_rev'),
+                        sim_run_id=body.get('sim_run_id'),
                     )
                     return self.send(201, rec)
                 if path == '/api/v1/users':

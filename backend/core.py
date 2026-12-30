@@ -465,24 +465,24 @@ class Store:
 
     def record_evidence(self, panel_id, meta, event_id=None, roi_id=None, quality='unknown',
                         vision_class='unknown', score=None, model_version=None, data_origin='device',
-                        config_rev=None):
+                        config_rev=None, sim_run_id=None):
         ev_id = 'EVID-' + uuid.uuid4().hex[:16]
         stamp = utc()
         with self.lock, self.connection:
             self.connection.execute(
                 'INSERT INTO evidence_items(evidence_id,panel_id,event_id,storage_key,sha256,mime_type,size_bytes,'
-                'width,height,roi_id,quality,vision_class,score,model_version,data_origin,config_rev,created_at) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                'width,height,roi_id,quality,vision_class,score,model_version,data_origin,config_rev,sim_run_id,created_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (
                     ev_id, panel_id, event_id, meta.get('storage_key'), meta.get('sha256'),
                     meta.get('mime_type'), meta.get('size_bytes'), meta.get('width'), meta.get('height'),
-                    roi_id, quality, vision_class, score, model_version, data_origin, config_rev, stamp,
+                    roi_id, quality, vision_class, score, model_version, data_origin, config_rev, sim_run_id, stamp,
                 ),
             )
         return {'evidence_id': ev_id, 'panel_id': panel_id, 'sha256': meta.get('sha256'),
                 'width': meta.get('width'), 'height': meta.get('height'),
                 'storage_key': meta.get('storage_key'), 'quality': quality, 'data_origin': data_origin,
-                'config_rev': config_rev, 'created_at': stamp}
+                'config_rev': config_rev, 'sim_run_id': sim_run_id, 'created_at': stamp}
 
     def list_evidence(self, panel_id=None, origin=None, limit=100):
         limit = max(1, min(500, int(limit)))
@@ -662,6 +662,221 @@ class Store:
     def models(self):
         with self.lock:
             return list_models(self.connection)
+
+    # ── v0.5.1 Secure Evidence Inference & Model Lifecycle ────────────────────
+    def verify_evidence_for_inference(self, evidence_id, panel_id, data_origin='device',
+                                      expected_config_rev=None, sim_run_id=None, max_age_seconds=120):
+        """Verify stored evidence identity, disk SHA-256, ROI, config_rev, origin, sim_run_id & freshness."""
+        with self.lock:
+            row = self.connection.execute('SELECT * FROM evidence_items WHERE evidence_id=?', (evidence_id,)).fetchone()
+        if not row:
+            return None, None, 'EVIDENCE_NOT_FOUND'
+        rec = dict(row)
+        if rec['panel_id'] != panel_id:
+            return rec, None, 'EVIDENCE_PANEL_MISMATCH'
+        if rec['data_origin'] != data_origin:
+            return rec, None, 'EVIDENCE_ORIGIN_MISMATCH'
+        if data_origin == 'simulated' and rec.get('sim_run_id') != sim_run_id:
+            return rec, None, 'EVIDENCE_SIM_RUN_MISMATCH'
+        if rec.get('roi_id') != f'{panel_id}-ROI':
+            return rec, None, 'EVIDENCE_ROI_MISMATCH'
+        if expected_config_rev and rec.get('config_rev') != expected_config_rev:
+            return rec, None, 'EVIDENCE_CONFIG_REV_MISMATCH'
+        try:
+            ts = dt.datetime.fromisoformat(str(rec['created_at']).replace('Z', '+00:00'))
+            age = (dt.datetime.now(dt.timezone.utc) - ts).total_seconds()
+            if age < -5 or age > max_age_seconds:
+                return rec, None, 'EVIDENCE_STALE'
+        except (ValueError, TypeError):
+            return rec, None, 'EVIDENCE_INVALID_TIMESTAMP'
+        if not self.evidence_dir or not rec.get('storage_key') or not rec.get('sha256'):
+            return rec, None, 'EVIDENCE_FILE_MISSING'
+        fpath = (self.evidence_dir / rec['storage_key']).resolve()
+        if fpath.parent != self.evidence_dir.resolve() or not fpath.is_file():
+            return rec, None, 'EVIDENCE_FILE_MISSING'
+        raw = fpath.read_bytes()
+        if hashlib.sha256(raw).hexdigest().lower() != str(rec['sha256']).lower():
+            return rec, None, 'EVIDENCE_HASH_MISMATCH'
+        return rec, raw, None
+
+    def register_vision_model(self, model_id, version, artifact_path, sha256, dataset_id=None,
+                              eval_metrics=None, notes='', actor='admin', models_dir=None):
+        """Register an evaluated, SHA-256-verified real-image JSON prototype model (inactive by default)."""
+        from ai.baseline_cv import PREPROCESS_VERSION, load_verified_json_artifact
+        if not model_id or not version:
+            raise InvalidEvent('model_id and version are required')
+        if not models_dir:
+            raise InvalidEvent('MODELS_DIR_NOT_CONFIGURED')
+        base = Path(models_dir).resolve()
+        ap = Path(artifact_path).resolve()
+        if not str(ap).startswith(str(base)):
+            raise InvalidEvent('MODEL_PATH_OUTSIDE_MODELS_DIR')
+        artifact = load_verified_json_artifact(ap, sha256)
+        if artifact.get('debug_nonreal') or artifact.get('data_origin') != 'real_image':
+            raise InvalidEvent('NONREAL_ARTIFACT_FORBIDDEN_FOR_EVALUATED')
+        if artifact.get('preprocess_version') != PREPROCESS_VERSION:
+            raise InvalidEvent('PREPROCESS_VERSION_MISMATCH')
+        metrics = dict(eval_metrics or {})
+        metrics.update({
+            'artifact_path': str(ap),
+            'sha256': sha256.lower(),
+            'preprocess_version': PREPROCESS_VERSION,
+            'data_origin': 'real_image',
+        })
+        stamp = utc()
+        with self.lock, self.connection:
+            self.connection.execute(
+                'INSERT OR REPLACE INTO model_registry(model_id,version,kind,dataset_id,status,metrics_json,notes,is_active,created_at) '
+                'VALUES(?,?,?,?,?,?,?,0,?)',
+                (model_id, version, 'vision', dataset_id, 'evaluated', json.dumps(metrics), notes, stamp),
+            )
+            self.connection.execute(
+                'INSERT INTO model_audit(model_id,version,action,actor,detail,created_at) VALUES(?,?,?,?,?,?)',
+                (model_id, version, 'register', actor, f'sha256={sha256[:12]}', stamp),
+            )
+        self.log_security('model.register', 'allowed', actor=actor, resource=f'{model_id}:{version}', detail=f'sha256={sha256[:12]}')
+        return {'model_id': model_id, 'version': version, 'status': 'evaluated', 'is_active': False, 'sha256': sha256.lower()}
+
+    def activate_vision_model(self, model_id, version, actor='admin'):
+        """Atomically activate an evaluated vision model, recording prior active version for rollback."""
+        stamp = utc()
+        with self.lock, self.connection:
+            target = self.connection.execute(
+                "SELECT * FROM model_registry WHERE model_id=? AND version=? AND kind='vision' AND status='evaluated'",
+                (model_id, version),
+            ).fetchone()
+            if not target:
+                raise InvalidEvent('EVALUATED_MODEL_NOT_FOUND')
+            prev = self.connection.execute(
+                "SELECT version FROM model_registry WHERE model_id=? AND kind='vision' AND is_active=1",
+                (model_id,),
+            ).fetchall()
+            for p in prev:
+                if p['version'] != version:
+                    self.connection.execute(
+                        'UPDATE model_registry SET is_active=0 WHERE model_id=? AND version=?',
+                        (model_id, p['version']),
+                    )
+                    self.connection.execute(
+                        'INSERT INTO model_audit(model_id,version,action,actor,detail,created_at) VALUES(?,?,?,?,?,?)',
+                        (model_id, p['version'], 'deactivate', actor, f'replaced_by={version}', stamp),
+                    )
+            self.connection.execute(
+                'UPDATE model_registry SET is_active=1, activated_at=?, activated_by=? WHERE model_id=? AND version=?',
+                (stamp, actor, model_id, version),
+            )
+            self.connection.execute(
+                'INSERT INTO model_audit(model_id,version,action,actor,detail,created_at) VALUES(?,?,?,?,?,?)',
+                (model_id, version, 'activate', actor, 'active', stamp),
+            )
+        self.log_security('model.activate', 'allowed', actor=actor, resource=f'{model_id}:{version}')
+        return {'model_id': model_id, 'version': version, 'is_active': True, 'activated_at': stamp}
+
+    def rollback_vision_model(self, model_id, actor='admin'):
+        """Atomically roll back to the most recently deactivated evaluated vision model."""
+        stamp = utc()
+        with self.lock, self.connection:
+            prev_row = self.connection.execute(
+                "SELECT version FROM model_audit WHERE model_id=? AND action='deactivate' ORDER BY id DESC LIMIT 1",
+                (model_id,),
+            ).fetchone()
+            if not prev_row:
+                raise InvalidEvent('NO_PREVIOUS_MODEL_FOR_ROLLBACK')
+            target_ver = prev_row['version']
+            exists = self.connection.execute(
+                "SELECT 1 FROM model_registry WHERE model_id=? AND version=? AND status='evaluated'",
+                (model_id, target_ver),
+            ).fetchone()
+            if not exists:
+                raise InvalidEvent('PREVIOUS_MODEL_UNAVAILABLE')
+            self.connection.execute('UPDATE model_registry SET is_active=0 WHERE model_id=?', (model_id,))
+            self.connection.execute(
+                'UPDATE model_registry SET is_active=1, activated_at=?, activated_by=? WHERE model_id=? AND version=?',
+                (stamp, actor, model_id, target_ver),
+            )
+            self.connection.execute(
+                'INSERT INTO model_audit(model_id,version,action,actor,detail,created_at) VALUES(?,?,?,?,?,?)',
+                (model_id, target_ver, 'rollback', actor, 'restored', stamp),
+            )
+        self.log_security('model.rollback', 'allowed', actor=actor, resource=f'{model_id}:{target_ver}')
+        return {'model_id': model_id, 'version': target_ver, 'is_active': True, 'rolled_back_at': stamp}
+
+    def get_active_vision_model(self, model_id=None):
+        with self.lock:
+            if model_id:
+                row = self.connection.execute(
+                    "SELECT * FROM model_registry WHERE model_id=? AND kind='vision' AND status='evaluated' AND is_active=1 LIMIT 1",
+                    (model_id,),
+                ).fetchone()
+            else:
+                row = self.connection.execute(
+                    "SELECT * FROM model_registry WHERE kind='vision' AND status='evaluated' AND is_active=1 ORDER BY activated_at DESC LIMIT 1"
+                ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            meta = json.loads(d.get('metrics_json') or '{}')
+        except ValueError:
+            meta = {}
+        d['artifact_path'] = meta.get('artifact_path')
+        d['sha256'] = meta.get('sha256')
+        return d
+
+    def record_inference(self, result, evidence_id=None, event_id=None, config_rev=None,
+                         data_origin='device', sim_run_id=None, model_id=None, actor='system'):
+        inf_id = 'INF-' + uuid.uuid4().hex[:16]
+        stamp = utc()
+        with self.lock, self.connection:
+            self.connection.execute(
+                'INSERT INTO ai_inferences(inference_id,evidence_id,panel_id,event_id,config_rev,data_origin,'
+                'sim_run_id,model_id,model_version,artifact_sha256,vision_class,quality,uncertainty,distance,'
+                'inference_ms,reason_codes_json,actor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (
+                    inf_id, evidence_id, result.get('panel_id') or 'unknown', event_id, config_rev,
+                    data_origin, sim_run_id, model_id, result.get('model_version'), result.get('artifact_sha256'),
+                    result.get('class', 'unknown'), result.get('quality', 'unknown'),
+                    result.get('uncertainty', 'high'), result.get('distance'), result.get('inference_ms'),
+                    json.dumps(result.get('reason_codes', [])), actor, stamp,
+                ),
+            )
+            if evidence_id and result.get('quality') == 'valid' and result.get('class') != 'unknown':
+                self.connection.execute(
+                    'UPDATE evidence_items SET vision_class=?, quality=?, model_version=?, score=NULL WHERE evidence_id=?',
+                    (result['class'], 'valid', result.get('model_version'), evidence_id),
+                )
+        out = dict(result)
+        out['inference_id'] = inf_id
+        return out
+
+    def list_inferences(self, panel_id=None, origin=None, limit=100):
+        limit = max(1, min(500, int(limit)))
+        clauses, params = [], []
+        if panel_id:
+            clauses.append('panel_id=?')
+            params.append(panel_id)
+        if origin and origin != 'all':
+            clauses.append('data_origin=?')
+            params.append(origin)
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        params.append(limit)
+        with self.lock:
+            rows = self.connection.execute(f'SELECT * FROM ai_inferences{where} ORDER BY created_at DESC LIMIT ?', params).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d['reason_codes'] = json.loads(d.pop('reason_codes_json', '[]'))
+            out.append(d)
+        return out
+
+    def list_model_audit(self, model_id=None, limit=100):
+        limit = max(1, min(500, int(limit)))
+        with self.lock:
+            if model_id:
+                rows = self.connection.execute('SELECT * FROM model_audit WHERE model_id=? ORDER BY id DESC LIMIT ?', (model_id, limit)).fetchall()
+            else:
+                rows = self.connection.execute('SELECT * FROM model_audit ORDER BY id DESC LIMIT ?', (limit,)).fetchall()
+        return [dict(r) for r in rows]
 
     def simulation(self, run_id=None):
         with self.lock, self.connection:

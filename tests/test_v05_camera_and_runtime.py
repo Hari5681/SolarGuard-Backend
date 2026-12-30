@@ -114,9 +114,11 @@ class V05CameraAndRuntimeTests(unittest.TestCase):
             self.assertIn('IMAGE_QUALITY_ABSTENTION', q_fail['reason_codes'])
             self.assertIn('IMAGE_TOO_DARK', q_fail['reason_codes'])
 
-            # ROI clamp safety
-            cropped = crop_roi(probe_img, {'x': -10, 'y': 10, 'w': 500, 'h': 50})
-            self.assertEqual(cropped.shape[:2], (50, 160))
+            # ROI validation rejects negative/out-of-bounds ROIs strictly
+            with self.assertRaises(ValueError):
+                crop_roi(probe_img, {'x': -10, 'y': 10, 'w': 500, 'h': 50})
+            cropped = crop_roi(probe_img, {'x': 0, 'y': 10, 'w': 140, 'h': 50})
+            self.assertEqual(cropped.shape[:2], (50, 140))
 
     def test_camera_disconnect_and_http_ai_routes(self):
         import os

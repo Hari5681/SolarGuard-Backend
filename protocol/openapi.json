@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.5.0",
+    "version": "0.5.1",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -952,6 +952,69 @@
         "responses": {
           "200": {
             "description": "Split counts and validation report"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/models/register": {
+      "post": {
+        "summary": "Admin-only registration of a SHA-256-verified real-image evaluated model artifact",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Model registered (inactive)"
+          },
+          "422": {
+            "description": "Rejected non-real, path traversal, or mismatched artifact"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/models/activate": {
+      "post": {
+        "summary": "Admin-only atomic activation of an evaluated vision model",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Model activated"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/models/rollback": {
+      "post": {
+        "summary": "Admin-only rollback to most recently deactivated evaluated vision model",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rollback completed"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/inferences": {
+      "get": {
+        "summary": "List persisted AI inference and abstention records",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Inference audit records"
           }
         }
       }

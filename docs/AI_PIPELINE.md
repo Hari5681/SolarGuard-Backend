@@ -44,3 +44,14 @@
      .\.venv-ai\Scripts\python.exe -m ai.train_cli --dataset "$env:SOLARGUARD_DATASET_DIR" --out models_local
      ```
   5. Only evaluate MobileNetV3-Small (`torch`/`torchvision` CPU) once hundreds of session-diverse labeled images per class are collected.
+
+
+## v0.5.1 AI Reliability & Security Hardening
+
+- **No client artifact overrides:** `POST /api/v1/ai/infer` returns HTTP `403 CLIENT_ARTIFACT_OVERRIDE_FORBIDDEN` if the caller supplies `artifact_path`, `expected_sha256`, `artifact`, or `sha256`, and logs the attempt in `security_audit`.
+- **Full evidence verification before inference:** `verify_evidence_for_inference()` enforces existence, `panel_id`, `data_origin`, `sim_run_id` isolation, `{panel_id}-ROI`, `config_rev`, timestamp freshness, persisted disk file inside `evidence_dir`, and SHA-256 integrity.
+- **Model lifecycle & RBAC (`model:manage`, admin-only):** Atomic `register`, `activate`, and `rollback` (`model_registry` + `model_audit`, schema **v7**). Refuses `debug_nonreal` artifacts, paths outside `SOLARGUARD_MODELS_DIR`, and `preprocess_version` mismatches.
+- **Persistent inference history (`ai_inferences`):** Every inference and abstention is stored with `model_version`, `artifact_sha256`, `evidence_id`, `panel_id`, `data_origin`, `sim_run_id`, `inference_ms`, `uncertainty`, and `reason_codes`. Valid non-unknown predictions update `evidence_items` for auditable fusion.
+- **Shared preprocessing & strict ROI:** `PREPROCESS_VERSION = 'rgb-roi-resize-256-v1'` (`256x256` `INTER_AREA`) is shared identically by training and inference. `validate_and_crop_roi()` strictly rejects negative, non-integer, too-small, and out-of-bounds ROIs.
+- **Concurrency-safe dataset manifest:** `manifest.lock` cross-thread/process lock + atomic temp-file `os.replace()`. Rejects poor-quality frames by default (`reject_poor_quality=True`) and blocks synthetic/non-real samples from verified real training (`NONREAL_SAMPLES_FORBIDDEN`).
+- **CI matrix:** Added `With OpenCV, NumPy & Pillow (AI Runtime)` job to `.github/workflows/ci.yml`.

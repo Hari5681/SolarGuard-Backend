@@ -8,7 +8,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 DEFAULT_PANELS = (
     ('SG-P01', 'P01', 'SIM-LAYOUT-1', 'SIM-LOAD', 'SIM-NOT-CALIBRATED', None, None, None),
@@ -397,6 +397,48 @@ def _migrate_v6(conn):
     )
 
 
+def _migrate_v7(conn):
+    """v7: model activation/rollback, evidence sim_run_id isolation, and persistent ai_inferences."""
+    _add_column_if_missing(conn, 'evidence_items', 'sim_run_id', 'TEXT')
+    _add_column_if_missing(conn, 'model_registry', 'is_active', 'INTEGER NOT NULL DEFAULT 0')
+    _add_column_if_missing(conn, 'model_registry', 'activated_at', 'TEXT')
+    _add_column_if_missing(conn, 'model_registry', 'activated_by', 'TEXT')
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS model_audit(
+        id INTEGER PRIMARY KEY,
+        model_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        action TEXT NOT NULL CHECK(action IN ('register','activate','deactivate','rollback')),
+        actor TEXT NOT NULL,
+        detail TEXT,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ai_inferences(
+        inference_id TEXT PRIMARY KEY,
+        evidence_id TEXT,
+        panel_id TEXT NOT NULL,
+        event_id TEXT,
+        config_rev TEXT,
+        data_origin TEXT NOT NULL,
+        sim_run_id TEXT,
+        model_id TEXT,
+        model_version TEXT,
+        artifact_sha256 TEXT,
+        vision_class TEXT NOT NULL,
+        quality TEXT NOT NULL,
+        uncertainty TEXT NOT NULL,
+        distance REAL,
+        inference_ms REAL,
+        reason_codes_json TEXT NOT NULL,
+        actor TEXT,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_inferences_panel_ts ON ai_inferences(panel_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ai_inferences_origin ON ai_inferences(data_origin, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_model_audit_model_id ON model_audit(model_id, id DESC);
+    """)
+
+
 def apply_migrations(conn):
     """Apply pending schema migrations atomically and return final schema version."""
     configure_connection(conn)
@@ -450,6 +492,14 @@ def apply_migrations(conn):
             )
             conn.execute('PRAGMA user_version = 6')
             current = 6
+        if current < 7:
+            _migrate_v7(conn)
+            conn.execute(
+                'INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(?,?,?)',
+                (7, utc_now(), 'v0.5.1: model activation/rollback, evidence sim_run_id, ai_inferences table'),
+            )
+            conn.execute('PRAGMA user_version = 7')
+            current = 7
     return current
 
 

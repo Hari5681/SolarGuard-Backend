@@ -111,7 +111,7 @@ class V04PredictiveAndAITests(unittest.TestCase):
             try:
                 ver = st.connection.execute('PRAGMA user_version').fetchone()[0]
                 self.assertEqual(ver, SCHEMA_VERSION)
-                self.assertEqual(ver, 6)
+                self.assertEqual(ver, 7)
                 idx = st.connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_events_origin_type_panel_id'"
                 ).fetchone()

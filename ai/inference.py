@@ -9,8 +9,13 @@ and safely abstains on unreliable evidence.
 import datetime as dt
 import time
 
-from ai.baseline_cv import extract_classical_features, load_verified_json_artifact, predict_with_centroid
-from ai.capture import crop_roi
+from ai.baseline_cv import (
+    PREPROCESS_VERSION,
+    extract_classical_features,
+    load_verified_json_artifact,
+    predict_with_centroid,
+)
+from ai.capture import validate_and_crop_roi
 from ai.quality import MAX_IMAGE_PIXELS, assess_frame_quality, parse_image_dimensions
 
 MODEL_CANDIDATE_COMPARISON = [
@@ -108,6 +113,16 @@ def predict_panel_image(image_bytes=None, panel_id=None, registered_model=None,
                         model_version=model_version, evidence_id=evidence_id,
                         inference_ms=(time.perf_counter() - t0) * 1000.0)
 
+    if artifact.get('debug_nonreal'):
+        return _abstain(panel_id, ['DEBUG_NONREAL_ARTIFACT_REJECTED'], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    if artifact.get('preprocess_version') != PREPROCESS_VERSION:
+        return _abstain(panel_id, ['PREPROCESS_VERSION_MISMATCH'], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
     if not image_bytes:
         return _abstain(panel_id, ['NO_IMAGE_SUPPLIED'], stamp,
                         model_version=model_version, evidence_id=evidence_id,
@@ -137,7 +152,12 @@ def predict_panel_image(image_bytes=None, panel_id=None, registered_model=None,
                         model_version=model_version, evidence_id=evidence_id,
                         inference_ms=(time.perf_counter() - t0) * 1000.0)
 
-    target = crop_roi(frame, roi) if roi else frame
+    try:
+        target = validate_and_crop_roi(frame, roi) if roi is not None else frame
+    except ValueError as exc:
+        return _abstain(panel_id, ['INVALID_ROI', str(exc)], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
     q_metrics = assess_frame_quality(target)
     if q_metrics.get('quality') != 'valid':
         return _abstain(panel_id, ['IMAGE_QUALITY_ABSTENTION', *q_metrics.get('reason_codes', [])],
@@ -170,6 +190,7 @@ def predict_panel_image(image_bytes=None, panel_id=None, registered_model=None,
         'distance': pred.get('distance'),
         'uncertainty': _distance_uncertainty(pred.get('distance'), abstention_distance),
         'model_version': artifact.get('model_version') or model_version,
+        'preprocess_version': PREPROCESS_VERSION,
         'artifact_sha256': art_sha,
         'inference_ms': round(elapsed_ms, 3),
         'reason_codes': [],
