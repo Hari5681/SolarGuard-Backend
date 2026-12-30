@@ -52,3 +52,18 @@
 - Hub marks nodes `online` (≤ 20 s), `stale` (20–60 s), `offline` (> 60 s).
 - On link loss, ESP32 nodes must rely on local hardware watchdogs and independent safety interlocks.
 - `POST /api/v1/command` is **always 403 `HARDWARE_ACTUATION_DISABLED`**.
+
+
+## v0.6 Warehouse Alert & Notification Protocol (REST)
+
+See `protocol/warehouse_alert_protocol.json` for the complete machine-readable contract.
+
+- **Architecture decision:** Continue using **HTTP REST polling/ACK** instead of adding an MQTT broker for the three-ESP32 prototype (Phase 01: `SG-PANEL`, Phase 02: `SG-ROBOT`, Phase 03: `SG-DOCK`).
+- **Offline voice playback:** Runs on the local backend computer via Windows `System.Speech.Synthesis.SpeechSynthesizer` (no MP3 files, no cloud APIs, configurable volume `0-100`, non-blocking priority queue). ESP32 onboard audio output is deferred pending speaker/amplifier electrical review.
+- **Safety isolation:**
+  - `GET /api/v1/warehouse/alert-state` forces `origin='device'` for enrolled real-device ESP32 tokens so simulated faults can **never** trigger a real warehouse alarm.
+  - Simulated alerts always return `hardware_alarm_allowed: false` and `buzzer_pattern: "off"`.
+- **Hardware-only tests still pending physical build:**
+  - Actual ESP32 Wi-Fi reconnect & power-loss behavior across Phases 01/02/03.
+  - Physical RGB LED, buzzer drive circuit, and SSD1306 OLED rendering.
+  - Physical robot navigation, emergency-stop interlock, and warehouse charging contacts.

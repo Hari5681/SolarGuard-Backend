@@ -144,7 +144,7 @@ def add_labeled_sample(root, raw_bytes, panel_id, label, session_id, scene_id=No
 
         rel_path = f'images/{label}/{panel_id}_{uuid.uuid4().hex[:10]}{ext}'
         dest = (root_p / rel_path).resolve()
-        if not str(dest).startswith(str(root_p.resolve())):
+        if not dest.is_relative_to(root_p.resolve()):
             raise ValueError('Invalid destination path')
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw_bytes)

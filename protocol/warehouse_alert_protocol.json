@@ -1,0 +1,42 @@
+{
+  "protocol_name": "SolarGuard Warehouse Alert & Notification Protocol",
+  "schema_version": "0.2",
+  "transport": "HTTP REST (localhost prototype; TLS reverse proxy required before LAN)",
+  "mqtt_decision": "Deferred — REST polling/ACK fits the 3-ESP32 local architecture cleanly without adding a broker.",
+  "audio_output": "Local backend offline TTS (Windows System.Speech). ESP32 speaker deferred pending hardware/electrical review.",
+  "safety_rule": "Simulated alerts ALWAYS set hardware_alarm_allowed=false and buzzer_pattern='off' for physical ESP32 clients.",
+  "phases": {
+    "phase_01": "Solar panel monitoring ESP32 (SG-PANEL -> P01, P02, P03)",
+    "phase_02": "Cleaning robot ESP32 (SG-ROBOT -> mission, battery, position, dock)",
+    "phase_03": "Warehouse & charging station ESP32 (SG-DOCK -> RGB LED, buzzer, OLED, ACK, heartbeat)"
+  },
+  "conditions": [
+    {"condition": "normal", "led": "green", "pattern": "solid", "buzzer": "off", "priority": 0},
+    {"condition": "cleaning_verified", "led": "green", "pattern": "solid", "buzzer": "short_beep", "priority": 1},
+    {"condition": "docking", "led": "blue", "pattern": "solid", "buzzer": "short_beep", "priority": 2},
+    {"condition": "cleaning", "led": "blue", "pattern": "solid", "buzzer": "off", "priority": 2},
+    {"condition": "reduced_performance", "led": "yellow", "pattern": "solid", "buzzer": "short_beep", "priority": 4},
+    {"condition": "verified_soiling", "led": "yellow", "pattern": "blink", "buzzer": "short_beep", "priority": 5},
+    {"condition": "device_offline", "led": "amber", "pattern": "solid", "buzzer": "warning_beep", "priority": 6},
+    {"condition": "maintenance", "led": "red", "pattern": "solid", "buzzer": "alert", "priority": 7},
+    {"condition": "critical_fault", "led": "red", "pattern": "blink", "buzzer": "emergency_alarm", "priority": 10}
+  ],
+  "example_warehouse_poll_response": {
+    "schema_version": "0.2",
+    "alert_id": "ALT-0123456789ab",
+    "condition": "verified_soiling",
+    "severity": "warning",
+    "priority": 5,
+    "panel_id": "SG-P02",
+    "data_origin": "device",
+    "hardware_alarm_allowed": true,
+    "rgb_led": {"color": "yellow", "rgb": [234, 179, 8], "pattern": "blink"},
+    "buzzer_pattern": "short_beep",
+    "oled_line1": "DUST P02",
+    "oled_line2": "WARNING",
+    "message": "Dust detected on panel two. Cleaning requested.",
+    "ack_required": true,
+    "acknowledged": false,
+    "heartbeat_status": "online"
+  }
+}

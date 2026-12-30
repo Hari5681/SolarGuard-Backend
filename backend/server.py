@@ -24,6 +24,7 @@ from ai.mobilenet_pipeline import evaluate_mobilenet_readiness, get_pipeline_sta
 from ai.quality import DecoderUnavailableError
 from backend.core import InvalidEvent, Store
 from backend.database import SCHEMA_VERSION
+from backend.engines.alerts import AlertManager, validate_esp32_warehouse_ack
 from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
 from backend.security import RateLimiter, has_permission, validate_image_upload
@@ -51,8 +52,9 @@ def _load_env_node_tokens():
 
 
 def make_handler(store, operator_token, device_token, node_tokens=None, rate_limiter=None,
-                 login_limiter=None, evidence_dir=None, allowed_origins=None):
+                 login_limiter=None, evidence_dir=None, allowed_origins=None, alert_manager=None):
     node_tokens = node_tokens or {}
+    alerts = alert_manager or AlertManager(auto_start_worker=True)
     limiter = rate_limiter or RateLimiter(max_requests=600, window_seconds=60)
     auth_limiter = login_limiter or RateLimiter(max_requests=10, window_seconds=60)
     ev_dir = Path(evidence_dir) if evidence_dir else None
@@ -436,6 +438,30 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, {'notifications': store.notifications(origin=origin)})
 
+            if path == '/api/v1/alerts':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, {
+                    'alerts': alerts.list_alerts(origin=origin),
+                    'voice': alerts.voice_status(),
+                })
+
+            if path == '/api/v1/warehouse/alert-state':
+                # Enrolled real-device ESP32 token strictly gets origin='device'; operators can inspect any origin
+                caller_origin = origin or 'device'
+                auth_header = self._bearer()
+                dev_cred = store.verify_device_token(auth_header) if auth_header else None
+                if dev_cred and dev_cred.get('data_origin') == 'device':
+                    caller_origin = 'device'
+                else:
+                    if not self.auth_user('read'):
+                        return
+                ov = store.overview(origin=caller_origin)
+                rb = (ov.get('robot') or {}).get('state')
+                dk = (ov.get('dock') or {}).get('charger_status')
+                hb = ((ov.get('connectivity') or {}).get('dock') or {}).get('status', 'unknown')
+                return self.send(200, alerts.current_warehouse_state(origin=caller_origin, robot_state=rb, dock_state=dk, heartbeat_status=hb))
+
             if path == '/api/v1/audit/security':
                 if not self.auth_user('audit:read'):
                     return
@@ -628,6 +654,10 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 '/api/v1/maintenance': 'maintenance:create',
                 '/api/v1/fault/state': 'fault:state',
                 '/api/v1/notifications/ack': 'notification:ack',
+                '/api/v1/alerts/emit': 'notification:ack',
+                '/api/v1/alerts/ack': 'notification:ack',
+                '/api/v1/alerts/voice': 'notification:ack',
+                '/api/v1/warehouse/alert-ack': 'notification:ack',
                 '/api/v1/ai/fuse': 'ai:fuse',
                 '/api/v1/ai/dataset/validate': 'ai:fuse',
                 '/api/v1/ai/dataset/label': 'evidence:upload',
@@ -665,6 +695,33 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if path == '/api/v1/notifications/ack':
                     ok = store.ack_notification(body.get('id'), actor=user['user_id'])
                     return self.send(200, {'acknowledged': ok})
+                if path == '/api/v1/alerts/emit':
+                    res = alerts.emit(
+                        body.get('condition'),
+                        panel_id=body.get('panel_id'),
+                        data_origin=body.get('data_origin', 'simulated'),
+                        detail=body.get('detail', ''),
+                        force=bool(body.get('force', False)),
+                        sim_run_id=body.get('sim_run_id'),
+                        speak=bool(body.get('speak', True)),
+                    )
+                    return self.send(200 if res.get('suppressed') else 201, res)
+                if path == '/api/v1/alerts/ack':
+                    acked = alerts.acknowledge(body.get('alert_id'), actor=user['user_id'])
+                    if not acked:
+                        return self.send(404, {'error': 'Alert not found'})
+                    return self.send(200, {'acknowledged': True, 'alert': acked})
+                if path == '/api/v1/alerts/voice':
+                    return self.send(200, alerts.configure_voice(
+                        enabled=body.get('enabled'),
+                        volume=body.get('volume'),
+                    ))
+                if path == '/api/v1/warehouse/alert-ack':
+                    ack_info = validate_esp32_warehouse_ack(body)
+                    acked = alerts.acknowledge(ack_info['alert_id'], actor=ack_info['node_id'])
+                    if not acked:
+                        return self.send(404, {'error': 'Alert not found'})
+                    return self.send(200, {'acknowledged': True, 'ack': ack_info, 'alert': acked})
                 if path == '/api/v1/ai/dataset/validate':
                     return self.send(200, validate_manifest(body))
                 if path == '/api/v1/ai/dataset/label':
@@ -823,7 +880,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     if reg_model:
                         models_dir = Path(os.getenv('SOLARGUARD_MODELS_DIR') or str(ROOT / 'models_local')).resolve()
                         ap = Path(reg_model.get('artifact_path') or '').resolve()
-                        if not str(ap).startswith(str(models_dir)):
+                        if not ap.is_relative_to(models_dir):
                             reg_model = None
                     result = predict_panel_image(
                         image_bytes=raw_img,

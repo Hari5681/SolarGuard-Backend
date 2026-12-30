@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.5.1",
+    "version": "0.6.0",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -1015,6 +1015,99 @@
         "responses": {
           "200": {
             "description": "Inference audit records"
+          }
+        }
+      }
+    },
+    "/api/v1/alerts": {
+      "get": {
+        "summary": "List dynamic warehouse alerts and offline voice TTS status",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Alerts list and voice config"
+          }
+        }
+      }
+    },
+    "/api/v1/alerts/emit": {
+      "post": {
+        "summary": "Emit a prioritized alert (simulated alerts never allow hardware alarms)",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Alert emitted"
+          },
+          "200": {
+            "description": "Duplicate suppressed by cooldown"
+          }
+        }
+      }
+    },
+    "/api/v1/alerts/ack": {
+      "post": {
+        "summary": "Acknowledge an alert without resolving underlying fault",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Alert acknowledged"
+          }
+        }
+      }
+    },
+    "/api/v1/alerts/voice": {
+      "post": {
+        "summary": "Toggle offline voice alerts and configure volume (0-100)",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated voice status"
+          }
+        }
+      }
+    },
+    "/api/v1/warehouse/alert-state": {
+      "get": {
+        "summary": "ESP32 warehouse poll endpoint returning RGB LED, buzzer pattern & 2-line OLED state",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Warehouse alert state payload"
+          }
+        }
+      }
+    },
+    "/api/v1/warehouse/alert-ack": {
+      "post": {
+        "summary": "Validate and record an ESP32 warehouse alert acknowledgement",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Warehouse ACK recorded"
           }
         }
       }

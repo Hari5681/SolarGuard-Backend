@@ -51,7 +51,7 @@ def validate_manifest(manifest, base_dir=None):
             seen_hashes[sha] = idx
         if base is not None and isinstance(item.get('path'), str):
             candidate = (base / item['path']).resolve()
-            if not str(candidate).startswith(str(base)):
+            if not candidate.is_relative_to(base):
                 errors.append(f'item[{idx}] path escapes base_dir')
             elif candidate.is_file() and isinstance(sha, str) and len(sha) == 64:
                 actual = hashlib.sha256(candidate.read_bytes()).hexdigest()

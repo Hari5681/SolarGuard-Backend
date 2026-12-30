@@ -4,11 +4,13 @@ Uses ONLY recorded, paired, origin-scoped observations. Never fabricates degrada
 rates, recovery estimates, battery reserves, or remaining-useful-life claims.
 """
 import datetime as dt
+import hashlib
 import json
+from pathlib import Path
 import statistics
 from backend.engines.quality import PANELS, is_finite_number
 
-PREDICTIVE_VERSION = 'stats-predictive-v1.0'
+PREDICTIVE_VERSION = 'stats-predictive-v1.1'
 MIN_TREND_SAMPLES = 5
 DECLINE_SLOPE_THRESHOLD = -0.005
 
@@ -125,16 +127,80 @@ def evaluate_cleaning_worthwhileness(
     }
 
 
-def analyze_predictive(conn, origin='device', sim_run_id=None, limit=600, robot_energy_wh=3.2):
+def _evidence_is_strictly_verified(conn, row, panel_id, origin, sim_run_id=None,
+                                   evidence_dir=None, max_age_seconds=120):
+    if not row:
+        return False
+    if row['panel_id'] != panel_id or row['data_origin'] != origin:
+        return False
+    if origin == 'simulated' and sim_run_id and row['sim_run_id'] != sim_run_id:
+        return False
+    if row['roi_id'] != f'{panel_id}-ROI':
+        return False
+    if row['quality'] != 'valid' or row['vision_class'] != 'visible_soiling':
+        return False
+    if not row['storage_key'] or not isinstance(row['sha256'], str) or len(row['sha256']) != 64:
+        return False
+    try:
+        ts = dt.datetime.fromisoformat(str(row['created_at']).replace('Z', '+00:00'))
+        age = (dt.datetime.now(dt.timezone.utc) - ts).total_seconds()
+        if age < -5 or age > max_age_seconds:
+            return False
+    except (ValueError, TypeError):
+        return False
+    human_ok = bool(row['reviewed_by'] and row['reviewed_at'])
+    model_ok = False
+    if row['model_version']:
+        mrow = conn.execute(
+            "SELECT 1 FROM model_registry WHERE version=? AND status='evaluated'",
+            (row['model_version'],),
+        ).fetchone()
+        model_ok = mrow is not None
+    if not (human_ok or model_ok):
+        return False
+    if evidence_dir is not None:
+        base = Path(evidence_dir).resolve()
+        fp = (base / row['storage_key']).resolve()
+        if not fp.is_relative_to(base) or not fp.is_file():
+            return False
+        if hashlib.sha256(fp.read_bytes()).hexdigest().lower() != row['sha256'].lower():
+            return False
+    return True
+
+
+def analyze_predictive(conn, origin='device', sim_run_id=None, limit=600, robot_energy_wh=3.2,
+                       evidence_dir=None, max_evidence_age_seconds=120):
     """Build per-panel statistical degradation, recurrence, and cleaning worthwhileness summary."""
     if origin not in ('device', 'simulated', 'replay'):
         origin = 'device'
 
-    # Pull latest robot battery strictly from same origin
-    r_row = conn.execute(
-        'SELECT payload FROM events WHERE message_type=? AND origin=? ORDER BY id DESC LIMIT 1',
-        ('robot.status', origin),
-    ).fetchone()
+    # Detect mixed simulation runs and never silently combine separate runs
+    mixed_runs = False
+    runs_seen = []
+    if origin == 'simulated' and not sim_run_id:
+        rrows = conn.execute(
+            "SELECT DISTINCT COALESCE(sim_run_id, json_extract(payload, '$.sim_run_id')) AS rid "
+            "FROM events WHERE message_type='panel.telemetry' AND origin='simulated' ORDER BY rid"
+        ).fetchall()
+        runs_seen = [r['rid'] for r in rrows if r['rid']]
+        if len(runs_seen) > 1:
+            mixed_runs = True
+            latest_r = conn.execute(
+                "SELECT COALESCE(sim_run_id, json_extract(payload, '$.sim_run_id')) AS rid "
+                "FROM events WHERE message_type='panel.telemetry' AND origin='simulated' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            sim_run_id = latest_r['rid'] if latest_r else None
+        elif len(runs_seen) == 1:
+            sim_run_id = runs_seen[0]
+
+    # Pull latest robot battery strictly from same origin and sim_run_id
+    r_sql = 'SELECT payload FROM events WHERE message_type=? AND origin=?'
+    r_params = ['robot.status', origin]
+    if sim_run_id:
+        r_sql += " AND COALESCE(sim_run_id, json_extract(payload, '$.sim_run_id'))=?"
+        r_params.append(sim_run_id)
+    r_sql += ' ORDER BY id DESC LIMIT 1'
+    r_row = conn.execute(r_sql, r_params).fetchone()
     battery_soc = None
     if r_row:
         try:
@@ -190,11 +256,17 @@ def analyze_predictive(conn, origin='device', sim_run_id=None, limit=600, robot_
         jrow = conn.execute(j_sql, j_params).fetchone()
         ineffective = int(jrow['cnt']) if jrow and origin == 'simulated' else 0
 
-        ev_row = conn.execute(
-            'SELECT quality, vision_class FROM evidence_items WHERE panel_id=? AND data_origin=? ORDER BY created_at DESC LIMIT 1',
-            (pid, origin),
-        ).fetchone()
-        ev_reliable = bool(ev_row and ev_row['quality'] == 'valid' and ev_row['vision_class'] == 'visible_soiling')
+        ev_sql = 'SELECT * FROM evidence_items WHERE panel_id=? AND data_origin=?'
+        ev_params = [pid, origin]
+        if sim_run_id:
+            ev_sql += ' AND sim_run_id=?'
+            ev_params.append(sim_run_id)
+        ev_sql += ' ORDER BY created_at DESC LIMIT 1'
+        ev_row = conn.execute(ev_sql, ev_params).fetchone()
+        ev_reliable = _evidence_is_strictly_verified(
+            conn, ev_row, pid, origin, sim_run_id=sim_run_id,
+            evidence_dir=evidence_dir, max_age_seconds=max_evidence_age_seconds,
+        )
 
         worth = evaluate_cleaning_worthwhileness(
             panel_id=pid,
@@ -217,6 +289,8 @@ def analyze_predictive(conn, origin='device', sim_run_id=None, limit=600, robot_
         'engine_version': PREDICTIVE_VERSION,
         'origin_filter': origin,
         'sim_run_id': sim_run_id,
+        'mixed_simulation_runs': mixed_runs,
+        'simulation_runs_seen': runs_seen,
         'robot_battery_soc': battery_soc,
         'generated_at': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
         'panels': panels_out,

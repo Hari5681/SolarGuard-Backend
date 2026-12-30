@@ -82,8 +82,9 @@ class V051SecurityHardeningTests(unittest.TestCase):
                     'debug_nonreal': False,
                     'prototypes': {'apparently_clean': {'mean_r': 125.0}},
                 }, models_dir / 'm2.json')
-                st.register_vision_model('sg-vis', 'v1.0', m1['path'], m1['sha256'], models_dir=models_dir)
-                st.register_vision_model('sg-vis', 'v2.0', m2['path'], m2['sha256'], models_dir=models_dir)
+                good_eval = {'split': 'test', 'data_origin': 'real_image', 'sample_count': 12, 'macro_f1': 0.84}
+                st.register_vision_model('sg-vis', 'v1.0', m1['path'], m1['sha256'], eval_metrics=good_eval, models_dir=models_dir)
+                st.register_vision_model('sg-vis', 'v2.0', m2['path'], m2['sha256'], eval_metrics=good_eval, models_dir=models_dir)
                 self.assertIsNone(st.get_active_vision_model('sg-vis'))
 
                 st.activate_vision_model('sg-vis', 'v1.0', actor='admin1')

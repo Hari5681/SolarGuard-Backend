@@ -657,7 +657,10 @@ class Store:
 
     def predictive_summary(self, origin='device', sim_run_id=None, limit=600):
         with self.lock:
-            return analyze_predictive(self.connection, origin=origin, sim_run_id=sim_run_id, limit=limit)
+            return analyze_predictive(
+                self.connection, origin=origin, sim_run_id=sim_run_id,
+                limit=limit, evidence_dir=self.evidence_dir,
+            )
 
     def models(self):
         with self.lock:
@@ -709,8 +712,20 @@ class Store:
             raise InvalidEvent('MODELS_DIR_NOT_CONFIGURED')
         base = Path(models_dir).resolve()
         ap = Path(artifact_path).resolve()
-        if not str(ap).startswith(str(base)):
+        if not ap.is_relative_to(base):
             raise InvalidEvent('MODEL_PATH_OUTSIDE_MODELS_DIR')
+        # Require genuine held-out real-image test evaluation before registering as evaluated
+        ev = eval_metrics if isinstance(eval_metrics, dict) else {}
+        macro_f1 = ev.get('macro_f1')
+        sample_count = ev.get('sample_count')
+        if (
+            ev.get('split') != 'test'
+            or ev.get('data_origin') != 'real_image'
+            or isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 1
+            or isinstance(macro_f1, bool) or not isinstance(macro_f1, (int, float))
+            or not (0.0 <= float(macro_f1) <= 1.0)
+        ):
+            raise InvalidEvent('HELD_OUT_EVALUATION_REQUIRED')
         artifact = load_verified_json_artifact(ap, sha256)
         if artifact.get('debug_nonreal') or artifact.get('data_origin') != 'real_image':
             raise InvalidEvent('NONREAL_ARTIFACT_FORBIDDEN_FOR_EVALUATED')
