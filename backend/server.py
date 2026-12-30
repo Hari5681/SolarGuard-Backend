@@ -15,7 +15,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from ai import VISION_CLASSES
-from ai.capture import get_roi_config
+from ai.capture import capture_from_webcam, encode_frame_jpeg, get_roi_config, probe_cameras
+from ai.dataset_store import add_labeled_sample, apply_grouped_split, dataset_summary
 from ai.datasets import validate_manifest
 from ai.evaluation import evaluate_predictions
 from ai.inference import predict_panel_image, recommend_candidates
@@ -362,6 +363,17 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, get_roi_config())
 
+            if path == '/api/v1/ai/cameras':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, probe_cameras())
+
+            if path == '/api/v1/ai/dataset/summary':
+                if not self.auth_user('read'):
+                    return
+                ds_dir = os.getenv('SOLARGUARD_DATASET_DIR') or str(ROOT / 'datasets')
+                return self.send(200, dataset_summary(ds_dir))
+
             if path == '/api/v1/ai/candidates':
                 if not self.auth_user('read'):
                     return
@@ -613,6 +625,9 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 '/api/v1/notifications/ack': 'notification:ack',
                 '/api/v1/ai/fuse': 'ai:fuse',
                 '/api/v1/ai/dataset/validate': 'ai:fuse',
+                '/api/v1/ai/dataset/label': 'evidence:upload',
+                '/api/v1/ai/dataset/split': 'ai:fuse',
+                '/api/v1/ai/camera/capture': 'evidence:upload',
                 '/api/v1/ai/evaluate': 'ai:fuse',
                 '/api/v1/ai/infer': 'ai:fuse',
                 '/api/v1/evidence/upload': 'evidence:upload',
@@ -631,7 +646,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             if not user:
                 return
             try:
-                max_b = MAX_UPLOAD_JSON_BYTES if path == '/api/v1/evidence/upload' else MAX_JSON_BYTES
+                max_b = MAX_UPLOAD_JSON_BYTES if path in ('/api/v1/evidence/upload', '/api/v1/ai/dataset/label', '/api/v1/ai/infer') else MAX_JSON_BYTES
                 body = self.receive(max_bytes=max_b)
                 if path == '/api/v1/maintenance':
                     mid = store.report_issue(body.get('panel_id'), body.get('description'), body.get('fault_id'), actor=user['user_id'])
@@ -644,6 +659,77 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return self.send(200, {'acknowledged': ok})
                 if path == '/api/v1/ai/dataset/validate':
                     return self.send(200, validate_manifest(body))
+                if path == '/api/v1/ai/dataset/label':
+                    ds_dir = os.getenv('SOLARGUARD_DATASET_DIR') or str(ROOT / 'datasets')
+                    raw = None
+                    if body.get('data_base64'):
+                        raw = base64.b64decode(body['data_base64'], validate=True)
+                    elif body.get('evidence_id') and ev_dir:
+                        ev_rec = store.get_evidence(body['evidence_id'])
+                        if not ev_rec or not ev_rec.get('storage_key'):
+                            raise InvalidEvent('Stored evidence image not found')
+                        fp = (ev_dir / ev_rec['storage_key']).resolve()
+                        if fp.parent != ev_dir.resolve() or not fp.is_file():
+                            raise InvalidEvent('Stored evidence file missing')
+                        raw = fp.read_bytes()
+                    else:
+                        raise InvalidEvent('Supply data_base64 or stored evidence_id')
+                    entry = add_labeled_sample(
+                        ds_dir, raw,
+                        panel_id=body.get('panel_id'),
+                        label=body.get('label'),
+                        session_id=body.get('session_id', ''),
+                        scene_id=body.get('scene_id'),
+                        notes=body.get('notes', ''),
+                    )
+                    return self.send(201, entry)
+                if path == '/api/v1/ai/dataset/split':
+                    ds_dir = os.getenv('SOLARGUARD_DATASET_DIR') or str(ROOT / 'datasets')
+                    return self.send(200, apply_grouped_split(ds_dir, seed=int(body.get('seed', 42))))
+                if path == '/api/v1/ai/camera/capture':
+                    panel_id = body.get('panel_id', 'SG-P01')
+                    if panel_id not in PANELS:
+                        raise InvalidEvent('Invalid panel_id')
+                    roi = body.get('roi')
+                    cap = capture_from_webcam(
+                        device_index=int(body.get('device_index', 0)),
+                        panel_id=panel_id,
+                        session_id=body.get('session_id', 'SESSION-LOCAL'),
+                        roi=roi,
+                    )
+                    if not cap.get('ok'):
+                        return self.send(503, cap)
+                    jpg = encode_frame_jpeg(cap['roi_frame'] if roi else cap['frame'])
+                    ev_rec = None
+                    if body.get('save_evidence', True):
+                        meta = validate_image_upload(jpg, filename='webcam_capture.jpg', require_decoder=True)
+                        if ev_dir:
+                            ev_dir.mkdir(parents=True, exist_ok=True)
+                            dest = (ev_dir / meta['storage_key']).resolve()
+                            if dest.parent != ev_dir.resolve():
+                                raise InvalidEvent('Invalid storage path')
+                            dest.write_bytes(jpg)
+                        ev_rec = store.record_evidence(
+                            panel_id=panel_id,
+                            meta=meta,
+                            event_id=body.get('event_id'),
+                            roi_id=f'{panel_id}-ROI',
+                            quality=cap['quality']['quality'],
+                            vision_class='unknown',
+                            data_origin=body.get('data_origin', 'device'),
+                            config_rev=body.get('config_rev', get_roi_config()['config_rev']),
+                        )
+                    return self.send(200, {
+                        'ok': True,
+                        'panel_id': panel_id,
+                        'shape': cap['shape'],
+                        'roi_shape': cap['roi_shape'],
+                        'quality': cap['quality'],
+                        'captured_at': cap['captured_at'],
+                        'evidence': ev_rec,
+                        'preview_base64': base64.b64encode(jpg).decode('ascii'),
+                        'mime_type': 'image/jpeg',
+                    })
                 if path == '/api/v1/ai/evaluate':
                     return self.send(200, evaluate_predictions(
                         body.get('records', []),
@@ -653,7 +739,35 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                         data_origin=body.get('data_origin', 'synthetic_fixture'),
                     ))
                 if path == '/api/v1/ai/infer':
-                    return self.send(200, predict_panel_image(panel_id=body.get('panel_id'), registered_model=None))
+                    raw_img = None
+                    ev_id = body.get('evidence_id')
+                    if body.get('data_base64'):
+                        raw_img = base64.b64decode(body['data_base64'], validate=True)
+                    elif ev_id and ev_dir:
+                        ev_rec = store.get_evidence(ev_id)
+                        if ev_rec and ev_rec.get('storage_key'):
+                            fp = (ev_dir / ev_rec['storage_key']).resolve()
+                            if fp.parent == ev_dir.resolve() and fp.is_file():
+                                raw_img = fp.read_bytes()
+                    reg_model = None
+                    for m in store.models():
+                        if m.get('kind') == 'vision' and m.get('status') == 'evaluated':
+                            try:
+                                meta_j = json.loads(m.get('metrics_json') or '{}')
+                            except ValueError:
+                                meta_j = {}
+                            if meta_j.get('artifact_path') and meta_j.get('sha256'):
+                                reg_model = dict(m, artifact_path=meta_j['artifact_path'], sha256=meta_j['sha256'])
+                                break
+                    return self.send(200, predict_panel_image(
+                        image_bytes=raw_img,
+                        panel_id=body.get('panel_id'),
+                        registered_model=reg_model,
+                        artifact_path=body.get('artifact_path'),
+                        expected_sha256=body.get('expected_sha256'),
+                        evidence_id=ev_id,
+                        roi=body.get('roi'),
+                    ))
                 if path == '/api/v1/ai/fuse':
                     res = store.run_fusion(
                         body.get('panel_id'),

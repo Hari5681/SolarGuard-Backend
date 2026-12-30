@@ -28,3 +28,19 @@
 - `POST /api/v1/ai/evaluate` (`ai:fuse`)
 - `POST /api/v1/ai/infer` (`ai:fuse`)
 - `POST /api/v1/ai/fuse` (`ai:fuse`) — `fusion-rules-v1.2` with `reinspection_required`, fault history & cleaning recovery history checks.
+
+
+## v0.5 AI Runtime, USB Camera & Local Dataset Guide
+
+- **Dedicated AI environment (optional):** `.venv-ai/` (`.gitignore`d) with `opencv-python-headless 5.1.0`, `numpy 2.6.0`, and `Pillow 13.0.0`. Core backend still passes **80/80 tests (1 skipped)** with pure Python 3.12 stdlib alone.
+- **Observed USB webcam check:** `PC Camera` (`USB\VID_AB20&PID_1276&MI_00`, index `0`, `640x480` 0.3 MP) detected via Windows DirectShow (`CAP_DSHOW`). Initial dark indoor frame measured `brightness=0.87`, `glare_ratio=0.0`, `blur_variance=5.31` -> honestly rejected as `quality="unknown"` (`IMAGE_TOO_DARK`, `IMAGE_BLUR`).
+- **Real CPU inference runtime (`ai/inference.py`):** Replaced `INFERENCE_RUNTIME_NOT_ATTACHED`. Loads SHA-256-verified `solarguard-json-prototype-v1` artifacts, clamps/crops ROI, checks image quality, extracts classical features, reports distance-based uncertainty (`low`/`medium`/`high`) and measured `inference_ms` (**median `31.31 ms` for `640x480` on CPU**), and abstains on missing/tampered artifacts or poor quality.
+- **What you must collect to train a real model:**
+  1. Place the Zebronics webcam in steady daylight facing **P01, P02, and P03** (clear focus, no direct glare).
+  2. Capture images across **at least 3 separate sessions/lighting conditions** via **AI & Faults -> USB camera preview & ROI capture** (or upload files).
+  3. Label samples in **AI & Faults -> Models & Pipeline -> Local dataset collection & labeling** (`apparently_clean`, `visible_soiling`, `visible_debris`, `shading`, `visible_damage`, `unknown`). Datasets stay outside Git (`SOLARGUARD_DATASET_DIR`).
+  4. Aim for 30+ diverse images per class across multiple sessions, click **Assign grouped split**, then run:
+     ```powershell
+     .\.venv-ai\Scripts\python.exe -m ai.train_cli --dataset "$env:SOLARGUARD_DATASET_DIR" --out models_local
+     ```
+  5. Only evaluate MobileNetV3-Small (`torch`/`torchvision` CPU) once hundreds of session-diverse labeled images per class are collected.

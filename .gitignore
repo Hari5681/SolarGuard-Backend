@@ -6,3 +6,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.venv-ai/
+datasets/
+models_local/
+evidence_local/

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -871,6 +871,87 @@
         "responses": {
           "200": {
             "description": "Per-panel statistical predictive summary"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/cameras": {
+      "get": {
+        "summary": "Probe connected USB webcams via optional OpenCV",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Camera probe result"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/camera/capture": {
+      "post": {
+        "summary": "Capture one frame from USB webcam with optional ROI crop and quality metrics",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Captured JPEG preview, quality metrics, and optional evidence item"
+          },
+          "503": {
+            "description": "OpenCV or camera unavailable"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/dataset/summary": {
+      "get": {
+        "summary": "Return local external dataset summary, class balance, duplicates, and split readiness",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dataset summary"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/dataset/label": {
+      "post": {
+        "summary": "Store a deduplicated labeled panel sample outside Git",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Dataset entry created"
+          },
+          "422": {
+            "description": "Duplicate or invalid sample"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/dataset/split": {
+      "post": {
+        "summary": "Assign leak-free grouped train/val/test splits across >=3 session/scene groups",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Split counts and validation report"
           }
         }
       }

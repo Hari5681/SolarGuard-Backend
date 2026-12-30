@@ -1,10 +1,17 @@
-"""D4 — Lightweight CV architecture comparison & honest inference entry point.
+"""D4 — Lightweight CV architecture comparison & REAL SHA-256-verified CPU inference runtime.
 
-NO fake weights, datasets, or accuracy numbers are bundled. Until a real dataset is
-collected, labeled, evaluated, and registered with SHA-256 integrity verification,
-inference always returns `NO_TRAINED_VISION_MODEL_INSTALLED`.
+No fake weights, fabricated datasets, or invented accuracy metrics are bundled.
+When an evaluated, SHA-256-verified JSON prototype artifact is supplied, this runtime
+decodes the real image, crops optional panel ROI, checks blur/glare/darkness quality,
+extracts classical OpenCV features, runs classification, measures actual latency,
+and safely abstains on unreliable evidence.
 """
 import datetime as dt
+import time
+
+from ai.baseline_cv import extract_classical_features, load_verified_json_artifact, predict_with_centroid
+from ai.capture import crop_roi
+from ai.quality import MAX_IMAGE_PIXELS, assess_frame_quality, parse_image_dimensions
 
 MODEL_CANDIDATE_COMPARISON = [
     {
@@ -13,7 +20,7 @@ MODEL_CANDIDATE_COMPARISON = [
         'data_requirement': 'low',
         'strengths': 'Interpretable color/texture/edge features, tiny footprint, fast CPU.',
         'limitations': 'Sensitive to lighting shifts, shadows, and glare; limited generalization.',
-        'status': 'recommended_first_baseline',
+        'status': 'implemented_cpu_runtime',
     },
     {
         'approach': 'mobilenet_v3_small',
@@ -21,7 +28,7 @@ MODEL_CANDIDATE_COMPARISON = [
         'data_requirement': 'medium (hundreds+ labeled session-diverse images per class)',
         'strengths': 'Strong accuracy/size balance via transfer learning; ONNX/TFLite CPU export.',
         'limitations': 'Requires real diverse dataset and calibration before deployment.',
-        'status': 'recommended_ml_candidate',
+        'status': 'optional_transfer_learning_candidate',
     },
     {
         'approach': 'efficientnet_lite0',
@@ -44,27 +51,128 @@ def recommend_candidates():
     }
 
 
-def predict_panel_image(image_bytes=None, panel_id=None, registered_model=None):
-    """Run panel RGB inference — honestly abstains when no evaluated verified model is installed."""
-    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
-    if not registered_model or registered_model.get('status') != 'evaluated':
-        return {
-            'panel_id': panel_id,
-            'quality': 'unknown',
-            'class': 'unknown',
-            'score': None,
-            'model_version': None,
-            'reason_codes': ['NO_TRAINED_VISION_MODEL_INSTALLED'],
-            'inferred_at': stamp,
-            'physical_actuation_authorized': False,
-        }
+def _abstain(panel_id, reason_codes, stamp, model_version=None, evidence_id=None,
+             quality_metrics=None, inference_ms=None, distance=None):
     return {
         'panel_id': panel_id,
+        'evidence_id': evidence_id,
         'quality': 'unknown',
+        'quality_metrics': quality_metrics,
         'class': 'unknown',
         'score': None,
-        'model_version': registered_model.get('version'),
-        'reason_codes': ['INFERENCE_RUNTIME_NOT_ATTACHED'],
+        'distance': distance,
+        'uncertainty': 'high',
+        'model_version': model_version,
+        'inference_ms': round(inference_ms, 3) if inference_ms is not None else None,
+        'reason_codes': list(reason_codes),
+        'inferred_at': stamp,
+        'physical_actuation_authorized': False,
+    }
+
+
+def _distance_uncertainty(best_dist, threshold):
+    if best_dist is None or not threshold or threshold <= 0:
+        return 'high'
+    ratio = float(best_dist) / float(threshold)
+    if ratio <= 0.45:
+        return 'low'
+    if ratio <= 0.80:
+        return 'medium'
+    return 'high'
+
+
+def predict_panel_image(image_bytes=None, panel_id=None, registered_model=None,
+                        artifact_path=None, expected_sha256=None, evidence_id=None,
+                        roi=None, abstention_distance=60.0):
+    """Run real SHA-256-verified CPU image inference, or safely abstain."""
+    t0 = time.perf_counter()
+    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
+
+    if not registered_model or registered_model.get('status') != 'evaluated':
+        return _abstain(panel_id, ['NO_TRAINED_VISION_MODEL_INSTALLED'], stamp,
+                        evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    model_version = registered_model.get('version')
+    art_path = artifact_path or registered_model.get('artifact_path')
+    art_sha = expected_sha256 or registered_model.get('sha256')
+    if not art_path or not art_sha:
+        return _abstain(panel_id, ['MODEL_ARTIFACT_METADATA_MISSING'], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    try:
+        artifact = load_verified_json_artifact(art_path, art_sha)
+    except ValueError as exc:
+        return _abstain(panel_id, ['ARTIFACT_INTEGRITY_FAILED', str(exc)], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    if not image_bytes:
+        return _abstain(panel_id, ['NO_IMAGE_SUPPLIED'], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    try:
+        w, h, _ = parse_image_dimensions(image_bytes)
+        if w * h > MAX_IMAGE_PIXELS:
+            raise ValueError('Image exceeds pixel cap')
+    except ValueError as exc:
+        return _abstain(panel_id, ['INVALID_IMAGE', str(exc)], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return _abstain(panel_id, ['OPENCV_NOT_INSTALLED'], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return _abstain(panel_id, ['IMAGE_DECODE_FAILED'], stamp,
+                        model_version=model_version, evidence_id=evidence_id,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    target = crop_roi(frame, roi) if roi else frame
+    q_metrics = assess_frame_quality(target)
+    if q_metrics.get('quality') != 'valid':
+        return _abstain(panel_id, ['IMAGE_QUALITY_ABSTENTION', *q_metrics.get('reason_codes', [])],
+                        stamp, model_version=model_version, evidence_id=evidence_id,
+                        quality_metrics=q_metrics,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    feat_res = extract_classical_features(target)
+    if not feat_res.get('ok'):
+        return _abstain(panel_id, [feat_res.get('reason', 'FEATURE_EXTRACTION_FAILED')],
+                        stamp, model_version=model_version, evidence_id=evidence_id,
+                        quality_metrics=q_metrics,
+                        inference_ms=(time.perf_counter() - t0) * 1000.0)
+
+    pred = predict_with_centroid(artifact, feat_res['features'], abstention_distance=abstention_distance)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if pred.get('class') == 'unknown' or pred.get('quality') != 'valid':
+        return _abstain(panel_id, pred.get('reason_codes', ['LOW_CONFIDENCE_ABSTENTION']),
+                        stamp, model_version=model_version, evidence_id=evidence_id,
+                        quality_metrics=q_metrics, inference_ms=elapsed_ms,
+                        distance=pred.get('distance'))
+
+    return {
+        'panel_id': panel_id,
+        'evidence_id': evidence_id,
+        'quality': 'valid',
+        'quality_metrics': q_metrics,
+        'class': pred['class'],
+        'score': None,  # Distance-based prototype; NOT a calibrated probability
+        'distance': pred.get('distance'),
+        'uncertainty': _distance_uncertainty(pred.get('distance'), abstention_distance),
+        'model_version': artifact.get('model_version') or model_version,
+        'artifact_sha256': art_sha,
+        'inference_ms': round(elapsed_ms, 3),
+        'reason_codes': [],
         'inferred_at': stamp,
         'physical_actuation_authorized': False,
     }
