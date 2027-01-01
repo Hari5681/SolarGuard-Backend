@@ -219,7 +219,9 @@ def make_gateway_handler(upstream_url=DEFAULT_UPSTREAM_URL, allowed_nodes=None,
             if node_id is not None and node_id not in node_allow:
                 return self._send_json(403, {'error': 'NODE_NOT_ALLOWED_ON_GATEWAY'})
 
-            canonical = json.dumps(payload, allow_nan=False).encode('utf-8') if _is_finite_json(payload) else raw
+            if not _is_finite_json(payload):
+                return self._send_json(422, {'error': 'NON_FINITE_NUMBER'})
+            canonical = json.dumps(payload, allow_nan=False).encode('utf-8')
             try:
                 status, data = self._forward('POST', '/api/v1/ingest', body=canonical, auth_header=auth_header)
                 return self._send_json(status, data)

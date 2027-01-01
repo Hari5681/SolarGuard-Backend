@@ -283,6 +283,10 @@ class SimulatedGatewayEndToEndTests(unittest.TestCase):
                     self._http('POST', f'{gw}/api/v1/ingest', token=robot_tok, raw_body=b'{not-json')[0],
                     422,
                 )
+                self.assertEqual(
+                    self._http('POST', f'{gw}/api/v1/ingest', token=robot_tok, raw_body=b'{"node_id":"SG-ROBOT","data_origin":"device","distance_cm":NaN}')[0],
+                    422,
+                )
 
                 # Verify real-device status surfaces exact readings and stays isolated from simulated
                 s_code, dev_status = self._http('GET', f'{be}/api/v1/status?origin=device', token=op_tok)
