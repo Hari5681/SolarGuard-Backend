@@ -190,7 +190,7 @@
     },
     "/api/v1/ingest": {
       "post": {
-        "summary": "Ingest canonical SolarGuard v0.1 event envelope",
+        "summary": "Ingest canonical SolarGuard v0.1 event envelope (includes Phase 02 SG-ROBOT sensor fields)",
         "security": [
           {
             "bearerAuth": []

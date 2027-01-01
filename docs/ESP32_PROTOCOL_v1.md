@@ -48,6 +48,59 @@
   "calibration_id": "UNSET-BENCH-CAL"
 }
 ```
+## Phase 02 `SG-ROBOT` Telemetry Extension (`robot.status`, Envelope v0.1)
+Optional Phase 02 sensor fields validated strictly by `backend/engines/quality.py` (`_validate_robot`):
+
+| Field | Type | Validation / Honesty Rule |
+|---|---|---|
+| `state` | string (1–40) or `null` | e.g. `bench_standby`, `obstacle_hold`, `tilt_hold`, `sensor_fault` |
+| `distance_cm` | number (`0.0–500.0`) or `null` | HC-SR04 distance in cm; **must be `null`** when `hcsr04_ok=false` |
+| `roll_deg` | number (`-180.0–180.0`) or `null` | MPU6050 roll in degrees; **must be `null`** when `mpu6050_ok=false` |
+| `pitch_deg` | number (`-180.0–180.0`) or `null` | MPU6050 pitch in degrees; **must be `null`** when `mpu6050_ok=false` |
+| `mpu6050_ok` | bool or `null` | `false` forces `roll_deg=null`, `pitch_deg=null`, `quality != "valid"` |
+| `hcsr04_ok` | bool or `null` | `false` forces `distance_cm=null`, `quality != "valid"` |
+| `obstacle` | bool or `null` | Canonical obstacle flag; `null` when ultrasonic sensor is unavailable |
+| `obstacle_warning` | bool or `null` | Must match `obstacle` when both are non-null |
+| `tilt_warning` | bool or `null` | `true` when `|roll_deg|` or `|pitch_deg|` exceeds threshold; `null` when IMU unavailable |
+| `sensor_fault` | bool or `null` | `true` forbids `quality="valid"` |
+| `led_green_on` | bool or `null` | Local GPIO25 green LED state |
+| `buzzer_active` | bool or `null` | Local GPIO26 buzzer active state |
+| `motor_control_enabled` | `false` or `null` | `true` is **rejected** (`422`); TB6612FNG not installed |
+
+```json
+{
+  "schema_version": "0.1",
+  "message_type": "robot.status",
+  "node_id": "SG-ROBOT",
+  "boot_id": "sg-robot-00a1b2c3d4e5f607",
+  "seq": 14,
+  "source_time_utc": null,
+  "time_quality": "unsynced",
+  "source_uptime_ms": 28000,
+  "quality": "valid",
+  "reason_codes": ["MOTORS_DISABLED"],
+  "data_origin": "device",
+  "state": "bench_standby",
+  "target_panel": null,
+  "battery_soc": null,
+  "position_valid": false,
+  "obstacle": false,
+  "obstacle_warning": false,
+  "tilt_warning": false,
+  "stop_active": true,
+  "sensor_fault": false,
+  "mpu6050_ok": true,
+  "hcsr04_ok": true,
+  "distance_cm": 48.5,
+  "roll_deg": 1.2,
+  "pitch_deg": -0.8,
+  "led_green_on": true,
+  "buzzer_active": false,
+  "motor_control_enabled": false
+}
+```
+Use `python -m backend.gateway` (see [LAN_GATEWAY.md](LAN_GATEWAY.md)) to accept `POST /api/v1/ingest` from a private LAN without changing `backend.server`'s localhost-only bind.
+
 ## Connectivity Loss & Actuation Safety
 - Hub marks nodes `online` (≤ 20 s), `stale` (20–60 s), `offline` (> 60 s).
 - On link loss, ESP32 nodes must rely on local hardware watchdogs and independent safety interlocks.
