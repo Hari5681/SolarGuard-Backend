@@ -19,7 +19,7 @@ from ai.capture import capture_from_webcam, encode_frame_jpeg, get_roi_config, p
 from ai.dataset_store import add_labeled_sample, apply_grouped_split, dataset_summary
 from ai.datasets import validate_manifest
 from ai.evaluation import evaluate_predictions
-from ai.inference import predict_panel_image, recommend_candidates
+from ai.inference import benchmark_cv_runtime, predict_panel_image, recommend_candidates
 from ai.mobilenet_pipeline import evaluate_mobilenet_readiness, get_pipeline_status
 from ai.quality import DecoderUnavailableError
 from backend.core import InvalidEvent, Store
@@ -29,6 +29,7 @@ from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
 from backend.security import RateLimiter, has_permission, validate_image_upload
 from simulator.lab.benchmark import benchmark_to_csv, run_benchmark
+from simulator.lab.interactive import InteractiveLabSession
 from simulator.lab.runner import SimulationRunner
 from simulator.lab.scenarios import list_scenarios
 
@@ -61,6 +62,8 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
     cors_allow = set(allowed_origins or ())
     sim_locks = {}
     sim_locks_guard = threading.Lock()
+    live_lab = InteractiveLabSession()
+    live_lab_lock = threading.Lock()
 
     def _run_lock(run_id):
         with sim_locks_guard:
@@ -385,6 +388,11 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, recommend_candidates())
 
+            if path == '/api/v1/ai/benchmark-cpu':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, benchmark_cv_runtime(iterations=10))
+
             if path == '/api/v1/ai/pipeline-status':
                 if not self.auth_user('read'):
                     return
@@ -602,6 +610,24 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     saved = store.save_benchmark(report)
                     store.log_security('sim.benchmark.create', 'allowed', actor=user['user_id'], resource=saved['bench_id'])
                     return self.send(201, saved)
+                except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
+                    return self.send(422, {'error': str(exc)})
+
+            # Interactive live Simulation Laboratory (streams via canonical v0.1 simulated envelope)
+            if path in ('/api/v1/simulation/interactive/step', '/api/v1/simulation/interactive/reset'):
+                user = self.auth_user('simulation:manage')
+                if not user:
+                    return
+                try:
+                    # Always drain any JSON request body (including on /reset) to keep HTTP/1.1 pooled connections clean.
+                    cl_hdr = self.headers.get('Content-Length')
+                    body = self.receive() if (path.endswith('/step') or (cl_hdr and int(cl_hdr) > 0)) else {}
+                    with live_lab_lock:
+                        if path.endswith('/reset'):
+                            res = live_lab.reset()
+                        else:
+                            res = live_lab.step_and_emit(store, body)
+                    return self.send(200, res)
                 except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
                     return self.send(422, {'error': str(exc)})
 

@@ -12,6 +12,7 @@ import time
 from ai.baseline_cv import (
     PREPROCESS_VERSION,
     extract_classical_features,
+    extract_extended_features,
     load_verified_json_artifact,
     predict_with_centroid,
 )
@@ -196,4 +197,67 @@ def predict_panel_image(image_bytes=None, panel_id=None, registered_model=None,
         'reason_codes': [],
         'inferred_at': stamp,
         'physical_actuation_authorized': False,
+    }
+
+
+def benchmark_cv_runtime(width=640, height=480, iterations=10):
+    """Measure real CPU latency of OpenCV feature extraction + centroid lookup.
+
+    Uses a deterministic synthetic gradient probe solely for timing — NEVER reports
+    accuracy or substitutes for real labeled-dataset evaluation.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return {'ok': False, 'reason_codes': ['OPTIONAL_AI_DEPS_MISSING'], 'accuracy_claim': None}
+
+    iters = max(3, min(40, int(iterations)))
+    w = max(64, min(1280, int(width)))
+    h = max(64, min(720, int(height)))
+    probe = np.zeros((h, w, 3), dtype=np.uint8)
+    probe[:, :, 0] = np.linspace(40, 180, w, dtype=np.uint8)[None, :]
+    probe[:, :, 1] = np.linspace(60, 200, h, dtype=np.uint8)[:, None]
+    probe[:, :, 2] = 120
+
+    base_times, ext_times, pred_times = [], [], []
+    # Warm-up call
+    f_warm = extract_classical_features(probe)
+    if not f_warm.get('ok'):
+        return {'ok': False, 'reason_codes': [f_warm.get('reason', 'OPTIONAL_AI_DEPS_MISSING')], 'accuracy_claim': None}
+    dummy_proto = {
+        'format': 'solarguard-json-prototype-v1',
+        'model_version': 'timing-probe-only',
+        'prototypes': {
+            'apparently_clean': {k: float(v) for k, v in f_warm['features'].items()},
+            'visible_soiling': {k: float(v) + 12.0 for k, v in f_warm['features'].items()},
+        },
+    }
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        fb = extract_classical_features(probe)
+        base_times.append((time.perf_counter() - t0) * 1000.0)
+
+        t1 = time.perf_counter()
+        extract_extended_features(probe)
+        ext_times.append((time.perf_counter() - t1) * 1000.0)
+
+        t2 = time.perf_counter()
+        predict_with_centroid(dummy_proto, fb['features'])
+        pred_times.append((time.perf_counter() - t2) * 1000.0)
+
+    def _p(vals, q):
+        sv = sorted(vals)
+        return round(sv[min(len(sv) - 1, int(len(sv) * q))], 3)
+
+    return {
+        'ok': True,
+        'probe_resolution': f'{w}x{h}',
+        'iterations': iters,
+        'baseline_9_feat_p50_ms': _p(base_times, 0.5),
+        'baseline_9_feat_p95_ms': _p(base_times, 0.95),
+        'extended_14_feat_p50_ms': _p(ext_times, 0.5),
+        'extended_14_feat_p95_ms': _p(ext_times, 0.95),
+        'centroid_lookup_p50_ms': _p(pred_times, 0.5),
+        'accuracy_claim': None,
+        'note': 'CPU timing probe using a synthetic frame only — NOT model accuracy.',
     }

@@ -6,6 +6,7 @@ otherwise returns structured abstention codes cleanly without affecting core API
 """
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 from ai import VISION_CLASSES
@@ -15,6 +16,15 @@ PREPROCESS_VERSION = 'rgb-roi-resize-256-v1'
 EXTENDED_FEATURE_VERSION = 'opencv-extended-14-v1'
 PREPROCESS_SIZE = (256, 256)
 FORBIDDEN_EXTS = ('.pkl', '.pickle', '.joblib', '.dill', '.marshal')
+
+_ARTIFACT_CACHE = {}
+_ARTIFACT_CACHE_LOCK = threading.Lock()
+
+
+def clear_artifact_cache():
+    """Clear in-process verified JSON artifact cache."""
+    with _ARTIFACT_CACHE_LOCK:
+        _ARTIFACT_CACHE.clear()
 
 
 def preprocess_frame(frame_bgr):
@@ -121,19 +131,36 @@ def save_json_artifact(artifact_dict, path):
 
 
 def load_verified_json_artifact(path, expected_sha256):
-    """Load a JSON prototype artifact only after verifying SHA-256 integrity (no pickle!)."""
+    """Load a JSON prototype artifact only after verifying SHA-256 integrity (no pickle!).
+
+    Uses a bounded in-process cache keyed by (resolved_path, sha256, mtime_ns, size)
+    so repeated CPU inferences skip redundant disk reads and JSON parsing while
+    immediately invalidating if the underlying file changes.
+    """
     p = Path(path)
     if p.suffix.lower() in FORBIDDEN_EXTS:
         raise ValueError(f'Unsafe artifact extension rejected: {p.suffix}')
     if not p.is_file():
         raise ValueError('Model artifact not found')
+    stat = p.stat()
+    resolved = str(p.resolve())
+    exp = str(expected_sha256 or '').lower()
+    cache_key = (resolved, exp, stat.st_mtime_ns, stat.st_size)
+    with _ARTIFACT_CACHE_LOCK:
+        cached = _ARTIFACT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     raw = p.read_bytes()
     actual = hashlib.sha256(raw).hexdigest()
-    if not isinstance(expected_sha256, str) or actual.lower() != expected_sha256.lower():
+    if not isinstance(expected_sha256, str) or actual.lower() != exp:
         raise ValueError('Model artifact SHA-256 mismatch')
     obj = json.loads(raw.decode('utf-8'))
     if not isinstance(obj, dict) or obj.get('format') != 'solarguard-json-prototype-v1':
         raise ValueError('Unsupported model artifact format')
+    with _ARTIFACT_CACHE_LOCK:
+        if len(_ARTIFACT_CACHE) > 16:
+            _ARTIFACT_CACHE.clear()
+        _ARTIFACT_CACHE[cache_key] = obj
     return obj
 
 

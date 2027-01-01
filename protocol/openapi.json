@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.8.0",
+    "version": "0.8.1",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -884,6 +884,54 @@
         "responses": {
           "200": {
             "description": "Before/after comparison list (empty for device origin until real cleanings exist)"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/benchmark-cpu": {
+      "get": {
+        "summary": "Measure actual CPU OpenCV feature-extraction and centroid latency (timing probe only, no accuracy claims)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Measured p50/p95 CPU latency in milliseconds"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/interactive/step": {
+      "post": {
+        "summary": "Advance interactive physics simulation lab one step with live environmental controls (simulated origin only)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Emitted synthetic telemetry snapshot"
+          },
+          "403": {
+            "description": "Insufficient role permission (simulation:manage)"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/interactive/reset": {
+      "post": {
+        "summary": "Reset interactive physics simulation lab into a new SIM-LIVE run revision",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "New run_id confirmation"
           }
         }
       }

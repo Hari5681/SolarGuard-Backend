@@ -534,6 +534,11 @@ def apply_migrations(conn):
             )
             conn.execute('PRAGMA user_version = 8')
             current = 8
+        # Idempotent query-acceleration index for robot/dock battery trend & history reads
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_events_origin_type_node_id '
+            'ON events(origin, message_type, node_id, id DESC)'
+        )
     return current
 
 
