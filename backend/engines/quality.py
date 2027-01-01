@@ -24,9 +24,13 @@ PRODUCERS = {
     'job.result': 'SG-ROBOT',
 }
 
-# Sanity bounds (generous for bench/small PV modules; reject obviously corrupted values)
+# Sanity bounds (generous for bench/small PV modules and Phase 02 robot sensors; reject corrupted values)
 TEMP_MIN_C = -40.0
 TEMP_MAX_C = 120.0
+ROBOT_DISTANCE_MIN_CM = 0.0
+ROBOT_DISTANCE_MAX_CM = 500.0
+ROBOT_ANGLE_MIN_DEG = -180.0
+ROBOT_ANGLE_MAX_DEG = 180.0
 DEFAULT_STALE_SECONDS = 20.0
 DEFAULT_OFFLINE_SECONDS = 60.0
 
@@ -171,10 +175,48 @@ def _validate_robot(e):
     soc = e.get('battery_soc')
     if soc is not None and (not is_finite_number(soc) or not 0.0 <= soc <= 100.0):
         raise InvalidEvent('Invalid battery_soc')
-    for flag in ('position_valid', 'obstacle', 'stop_active'):
+    for flag in (
+        'position_valid', 'obstacle', 'stop_active',
+        'obstacle_warning', 'tilt_warning', 'sensor_fault',
+        'mpu6050_ok', 'hcsr04_ok', 'led_green_on', 'buzzer_active',
+    ):
         val = e.get(flag)
         if val is not None and type(val) is not bool:
             raise InvalidEvent(f'Invalid {flag}')
+    motor_enabled = e.get('motor_control_enabled')
+    if motor_enabled is not None:
+        if type(motor_enabled) is not bool:
+            raise InvalidEvent('Invalid motor_control_enabled')
+        if motor_enabled is True:
+            raise InvalidEvent('Motor control must remain disabled')
+    state = e.get('state')
+    if state is not None and (not isinstance(state, str) or not 1 <= len(state) <= 40):
+        raise InvalidEvent('Invalid robot state')
+    dist = e.get('distance_cm')
+    if dist is not None and (not is_finite_number(dist) or not ROBOT_DISTANCE_MIN_CM <= dist <= ROBOT_DISTANCE_MAX_CM):
+        raise InvalidEvent('Invalid distance_cm')
+    for angle_key in ('roll_deg', 'pitch_deg'):
+        ang = e.get(angle_key)
+        if ang is not None and (not is_finite_number(ang) or not ROBOT_ANGLE_MIN_DEG <= ang <= ROBOT_ANGLE_MAX_DEG):
+            raise InvalidEvent(f'Invalid {angle_key}')
+    if e.get('hcsr04_ok') is False and dist is not None:
+        raise InvalidEvent('Unavailable ultrasonic reading must be null when hcsr04_ok is false')
+    if e.get('hcsr04_ok') is True and dist is None:
+        raise InvalidEvent('Missing distance_cm when hcsr04_ok is true')
+    if e.get('mpu6050_ok') is False and (e.get('roll_deg') is not None or e.get('pitch_deg') is not None):
+        raise InvalidEvent('Unavailable IMU reading must be null when mpu6050_ok is false')
+    if e.get('mpu6050_ok') is True and (e.get('roll_deg') is None or e.get('pitch_deg') is None):
+        raise InvalidEvent('Missing IMU angle when mpu6050_ok is true')
+    if (
+        e.get('obstacle_warning') is not None
+        and e.get('obstacle') is not None
+        and e.get('obstacle_warning') != e.get('obstacle')
+    ):
+        raise InvalidEvent('Inconsistent obstacle and obstacle_warning flags')
+    if e['quality'] == 'valid' and (
+        e.get('sensor_fault') is True or e.get('mpu6050_ok') is False or e.get('hcsr04_ok') is False
+    ):
+        raise InvalidEvent('Quality cannot be valid when a sensor fault is reported')
     target = e.get('target_panel')
     if target is not None and target not in PANELS:
         raise InvalidEvent('Unknown target_panel')
