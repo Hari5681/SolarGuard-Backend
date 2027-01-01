@@ -12,7 +12,7 @@ import datetime as dt
 import json
 import uuid
 
-FUSION_VERSION = 'fusion-rules-v1.3'
+FUSION_VERSION = 'fusion-rules-v1.4'
 
 RECOMMENDATION_LABELS = {
     'monitor': 'Continue monitoring',
@@ -26,6 +26,53 @@ RECOMMENDATION_LABELS = {
     'manual_inspection': 'Request manual maintenance',
     'manual_damage_inspection': 'Request manual maintenance',
     'immediate_alarm_inhibit': 'Raise a critical safety alert',
+}
+
+MAINTENANCE_GUIDANCE = {
+    'normal': [
+        'No intervention required; keep scheduled monitoring active.',
+    ],
+    'critical_safety_fault': [
+        'Keep robot movement and charging disabled.',
+        'Inspect the active critical fault before clearing or restarting.',
+    ],
+    'sensor_or_data_issue': [
+        'Check sensor wiring, voltage divider levels, and communication freshness.',
+        'Do not dispatch cleaning based on stale or invalid telemetry.',
+    ],
+    'environmental_drop': [
+        'Verify ambient cloud cover or obstruction over the reference light sensor.',
+        'Wait for stable irradiance before re-evaluating individual panels.',
+    ],
+    'post_clean_unresolved': [
+        'Do not trigger another cleaning pass on the same panel.',
+        'Inspect connectors, load resistance, shading, or cell degradation manually.',
+    ],
+    'unknown_insufficient_evidence': [
+        'Capture a fresh, well-lit ROI image of the affected panel.',
+        'Record a manual inspection label before deciding on cleaning.',
+    ],
+    'confirmed_visible_soiling': [
+        'Confirm dry surface conditions and safe robot battery reserve.',
+        'Queue supervised cleaning pass (physical motor actuation remains disabled in prototype).',
+        'Verify post-clean recovery under comparable light and temperature.',
+    ],
+    'partial_shading': [
+        'Identify external shade sources (poles, foliage, nearby structures).',
+        'Do not clean a shaded panel unless visible soiling is also confirmed.',
+    ],
+    'obstruction_or_debris': [
+        'Clear physical debris manually before any robotic pass.',
+        'Inspect panel glass for scratches or edge seal damage.',
+    ],
+    'visible_damage': [
+        'Inhibit cleaning immediately to avoid worsening surface cracks.',
+        'Isolate electrical inspection and schedule panel replacement review.',
+    ],
+    'electrical_anomaly_clean_surface': [
+        'Do not dispatch cleaning robot — surface appears visually clean.',
+        'Test open-circuit voltage, current sensor calibration, connectors, and load.',
+    ],
 }
 
 
@@ -93,6 +140,13 @@ def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='
                     f'Electrical status is {electrical_status}; continue monitoring.')
 
     category, uncertainty, severity, action, reason = decision
+    conf_note = (
+        'High uncertainty: abstained from automated cleaning recommendation.'
+        if uncertainty == 'high'
+        else 'Trusted human-reviewed or evaluated evidence corroborated with electrical rules.'
+        if vision_trusted and vision_quality == 'valid'
+        else 'Rule-based diagnostic summary without calibrated probability score.'
+    )
     return {
         'decision_id': 'DEC-' + uuid.uuid4().hex[:16],
         'panel_id': panel_id,
@@ -103,9 +157,12 @@ def fuse_evidence(panel_id, electrical_status, vision_event=None, data_quality='
         'reason_codes': reason_codes,
         'fault_category': category,
         'uncertainty': uncertainty,
+        'confidence_note': conf_note,
         'severity': severity,
         'recommended_action': action,
         'recommendation_label': RECOMMENDATION_LABELS.get(action, 'Request inspection'),
+        'maintenance_steps': list(MAINTENANCE_GUIDANCE.get(category, ['Inspect panel manually.'])),
+        'evidence_summary': f'electrical={electrical_status}, quality={data_quality}, vision={vision_class} (trusted={bool(vision_trusted)})',
         'reason': reason,
         'evidence_refs': evidence_refs,
         'data_origin': data_origin,

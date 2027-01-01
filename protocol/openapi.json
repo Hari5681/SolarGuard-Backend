@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.6.0",
+    "version": "0.8.0",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -835,6 +835,70 @@
         "responses": {
           "200": {
             "description": "Dependency and pipeline readiness status"
+          }
+        }
+      }
+    },
+    "/api/v1/analytics/thresholds": {
+      "get": {
+        "summary": "Read active configurable anomaly, trend, and cleaning-optimization thresholds",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active threshold configuration"
+          }
+        }
+      },
+      "post": {
+        "summary": "Update configurable diagnostic and cleaning thresholds (fault:state permission)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Persisted threshold configuration"
+          },
+          "403": {
+            "description": "Insufficient role permission"
+          },
+          "422": {
+            "description": "Threshold bound or cross-field validation error"
+          }
+        }
+      }
+    },
+    "/api/v1/analytics/cleaning-comparison": {
+      "get": {
+        "summary": "Recorded origin-scoped before/after cleaning comparisons",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Before/after comparison list (empty for device origin until real cleanings exist)"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/diagnostics": {
+      "get": {
+        "summary": "Compact AI readiness, active model, recent decisions, and active thresholds",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Combined AI diagnostic snapshot"
           }
         }
       }

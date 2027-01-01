@@ -39,7 +39,7 @@ class V051SecurityHardeningTests(unittest.TestCase):
             st = Store(Path(tmp) / 's.sqlite3', evidence_dir=Path(tmp) / 'ev')
             try:
                 self.assertEqual(st.connection.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
-                self.assertEqual(SCHEMA_VERSION, 7)
+                self.assertEqual(SCHEMA_VERSION, 8)
 
                 # Non-real debug artifact must be REJECTED
                 bad = save_json_artifact({

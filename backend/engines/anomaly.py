@@ -2,18 +2,21 @@
 import statistics
 from backend.engines.quality import PANELS, is_finite_number
 
-DETECTOR_VERSION = 'rules-v1.2'
+DETECTOR_VERSION = 'rules-v1.3'
 LOW_PERF_THRESHOLD = 0.80
 RECOVERY_PERF_THRESHOLD = 0.88
+CRITICAL_PERF_THRESHOLD = 0.50
 MIN_LIGHT_THRESHOLD = 0.25
 PERSISTENCE_SAMPLES = 3
+TEMP_WARNING_C = 65.0
 
 
 def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light=MIN_LIGHT_THRESHOLD,
                            persistence=PERSISTENCE_SAMPLES, recovery_ratio=RECOVERY_PERF_THRESHOLD,
-                           prev_status=None):
+                           prev_status=None, critical_ratio=CRITICAL_PERF_THRESHOLD,
+                           temp_warning_c=TEMP_WARNING_C):
     """Evaluate recent telemetry samples using STRICTLY contiguous valid readings (E0.3)
-    plus configurable hysteresis (enter below `low_perf_ratio`, exit above `recovery_ratio`).
+    plus configurable hysteresis, critical threshold, and thermal derating check.
 
     Any missing, invalid, or low-light sample resets the contiguous run so stale
     measurements can never be stitched across gaps.
@@ -27,6 +30,9 @@ def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light
             'reason_codes': ['INSUFFICIENT_VALID_SAMPLES'],
             'sample_count': 0,
             'median_relative_performance': None,
+            'deficit_pct': None,
+            'temp_warning': False,
+            'explanation': 'No valid telemetry samples recorded yet.',
         }
 
     tail = samples[-persistence:]
@@ -39,11 +45,15 @@ def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light
             'reason_codes': ['INSUFFICIENT_VALID_SAMPLES'],
             'sample_count': len(tail),
             'median_relative_performance': None,
+            'deficit_pct': None,
+            'temp_warning': False,
+            'explanation': f'Need {persistence} contiguous valid samples (have {len(tail)}).',
         }
 
     # Check every sample in the contiguous tail window
     ratios = []
     lights = []
+    temps = []
     for s in tail:
         if (
             not isinstance(s, dict)
@@ -60,9 +70,14 @@ def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light
                 'reason_codes': ['NON_CONTIGUOUS_OR_INVALID_SAMPLE'],
                 'sample_count': 0,
                 'median_relative_performance': None,
+                'deficit_pct': None,
+                'temp_warning': False,
+                'explanation': 'Contiguous window interrupted by missing or invalid sample.',
             }
         if is_finite_number(s.get('reference_light_value')):
             lights.append(float(s['reference_light_value']))
+        if is_finite_number(s.get('panel_temp_c')):
+            temps.append(float(s['panel_temp_c']))
         ratios.append(float(s['power_w']) / float(s['expected_power_w']))
 
     if lights and statistics.median(lights) < min_light:
@@ -74,17 +89,31 @@ def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light
             'reason_codes': ['LOW_REFERENCE_LIGHT'],
             'sample_count': len(tail),
             'median_relative_performance': None,
+            'deficit_pct': None,
+            'temp_warning': bool(temps and statistics.median(temps) >= temp_warning_c),
+            'explanation': f'Reference light ({statistics.median(lights):.2f}) is below minimum threshold ({min_light:.2f}).',
         }
 
     med_ratio = statistics.median(ratios)
+    deficit_pct = round(max(0.0, (1.0 - med_ratio) * 100.0), 1)
+    med_temp = statistics.median(temps) if temps else None
+    temp_warn = bool(med_temp is not None and med_temp >= temp_warning_c)
     persistent_low = all(r < low_perf_ratio for r in ratios)
     in_hysteresis_band = (
         prev_status == 'persistent_anomaly'
         and med_ratio < max(low_perf_ratio, recovery_ratio)
     )
     if persistent_low or in_hysteresis_band:
-        severity = 'warning' if med_ratio >= 0.50 else 'critical'
+        severity = 'warning' if med_ratio >= critical_ratio else 'critical'
         codes = ['PERSISTENT_LOW_RELATIVE_PERFORMANCE'] if persistent_low else ['HYSTERESIS_HOLD_BELOW_RECOVERY']
+        if temp_warn:
+            codes.append('THERMAL_DERATING_WARNING')
+        explanation = (
+            f'Median output is {med_ratio * 100:.1f}% of expected ({deficit_pct:.1f}% deficit) '
+            f'across {len(tail)} contiguous samples (threshold {low_perf_ratio * 100:.0f}%).'
+        )
+        if temp_warn:
+            explanation += f' High panel temperature ({med_temp:.1f}°C >= {temp_warning_c:.0f}°C) may contribute.'
         return {
             'detector_version': DETECTOR_VERSION,
             'status': 'persistent_anomaly',
@@ -93,17 +122,27 @@ def evaluate_panel_samples(samples, low_perf_ratio=LOW_PERF_THRESHOLD, min_light
             'reason_codes': codes,
             'sample_count': len(tail),
             'median_relative_performance': round(med_ratio, 4),
+            'deficit_pct': deficit_pct,
+            'temp_warning': temp_warn,
             'hysteresis_active': bool(in_hysteresis_band and not persistent_low),
+            'explanation': explanation,
         }
+    codes = ['THERMAL_DERATING_WARNING'] if temp_warn else []
+    explanation = f'Output healthy at {med_ratio * 100:.1f}% of expected across {len(tail)} contiguous samples.'
+    if temp_warn:
+        explanation += f' Monitor temperature ({med_temp:.1f}°C >= {temp_warning_c:.0f}°C).'
     return {
         'detector_version': DETECTOR_VERSION,
         'status': 'normal',
         'anomaly_detected': False,
         'severity': 'info',
-        'reason_codes': [],
+        'reason_codes': codes,
         'sample_count': len(tail),
         'median_relative_performance': round(med_ratio, 4),
+        'deficit_pct': deficit_pct,
+        'temp_warning': temp_warn,
         'hysteresis_active': False,
+        'explanation': explanation,
     }
 
 

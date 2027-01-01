@@ -99,6 +99,10 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             }
             if extra_headers:
                 headers.update(extra_headers)
+            # Close socket on error responses so unread request bodies cannot desync HTTP/1.1 keep-alive.
+            if status >= 400:
+                self.close_connection = True
+                headers['Connection'] = 'close'
             req_origin = self.headers.get('Origin')
             if req_origin and req_origin in cors_allow:
                 headers['Access-Control-Allow-Origin'] = req_origin
@@ -395,6 +399,31 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 run_id = q.get('run_id', [None])[0]
                 return self.send(200, store.predictive_summary(origin=origin or 'device', sim_run_id=run_id))
 
+            if path == '/api/v1/analytics/thresholds':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, store.get_thresholds())
+
+            if path == '/api/v1/analytics/cleaning-comparison':
+                if not self.auth_user('read'):
+                    return
+                run_id = q.get('run_id', [None])[0]
+                return self.send(200, store.cleaning_comparisons(origin=origin or 'device', sim_run_id=run_id))
+
+            if path == '/api/v1/ai/diagnostics':
+                if not self.auth_user('read'):
+                    return
+                eff = origin or 'device'
+                return self.send(200, {
+                    'origin_filter': eff,
+                    'pipeline': get_pipeline_status(),
+                    'mobilenet_v3_small': evaluate_mobilenet_readiness(),
+                    'models': store.models(),
+                    'active_model': store.get_active_vision_model(),
+                    'recent_decisions': store.ai_decisions(limit=12),
+                    'thresholds': store.get_thresholds(),
+                })
+
             if path == '/api/v1/auth/me':
                 user = self.auth_user('read')
                 if not user:
@@ -653,6 +682,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             perm_map = {
                 '/api/v1/maintenance': 'maintenance:create',
                 '/api/v1/fault/state': 'fault:state',
+                '/api/v1/analytics/thresholds': 'fault:state',
                 '/api/v1/notifications/ack': 'notification:ack',
                 '/api/v1/alerts/emit': 'notification:ack',
                 '/api/v1/alerts/ack': 'notification:ack',
@@ -692,6 +722,8 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if path == '/api/v1/fault/state':
                     store.change_fault(body.get('fault_id'), body.get('state'), actor=user['user_id'], reason=body.get('reason', ''))
                     return self.send(200, {'updated': True})
+                if path == '/api/v1/analytics/thresholds':
+                    return self.send(200, store.update_thresholds(body, actor=user['user_id']))
                 if path == '/api/v1/notifications/ack':
                     ok = store.ack_notification(body.get('id'), actor=user['user_id'])
                     return self.send(200, {'acknowledged': ok})

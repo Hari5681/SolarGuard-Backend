@@ -42,7 +42,7 @@ class V04PredictiveAndAITests(unittest.TestCase):
         self.assertFalse(r['hysteresis_active'])
 
     def test_fusion_v13_recommendation_labels_cover_all_seven(self):
-        self.assertEqual(FUSION_VERSION, 'fusion-rules-v1.3')
+        self.assertEqual(FUSION_VERSION, 'fusion-rules-v1.4')
         expected_labels = {
             'Continue monitoring',
             'Request inspection',
@@ -111,7 +111,7 @@ class V04PredictiveAndAITests(unittest.TestCase):
             try:
                 ver = st.connection.execute('PRAGMA user_version').fetchone()[0]
                 self.assertEqual(ver, SCHEMA_VERSION)
-                self.assertEqual(ver, 7)
+                self.assertEqual(ver, 8)
                 idx = st.connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_events_origin_type_panel_id'"
                 ).fetchone()
