@@ -8,7 +8,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 DEFAULT_PANELS = (
     ('SG-P01', 'P01', 'SIM-LAYOUT-1', 'SIM-LOAD', 'SIM-NOT-CALIBRATED', None, None, None),
@@ -439,6 +439,32 @@ def _migrate_v7(conn):
     """)
 
 
+def _migrate_v8(conn):
+    """v8: configurable diagnostic, trend, and cleaning-optimization thresholds."""
+    stamp = utc_now()
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS threshold_config(
+        config_id TEXT PRIMARY KEY,
+        low_perf_ratio REAL NOT NULL DEFAULT 0.80,
+        recovery_perf_ratio REAL NOT NULL DEFAULT 0.88,
+        critical_perf_ratio REAL NOT NULL DEFAULT 0.50,
+        min_light_threshold REAL NOT NULL DEFAULT 0.25,
+        persistence_samples INTEGER NOT NULL DEFAULT 3,
+        temp_warning_c REAL NOT NULL DEFAULT 65.0,
+        decline_slope_threshold REAL NOT NULL DEFAULT -0.005,
+        cleaning_window_hours REAL NOT NULL DEFAULT 4.0,
+        robot_energy_wh REAL NOT NULL DEFAULT 3.2,
+        battery_reserve_pct REAL NOT NULL DEFAULT 25.0,
+        updated_by TEXT NOT NULL DEFAULT 'system',
+        updated_at TEXT NOT NULL
+    );
+    """)
+    conn.execute(
+        'INSERT OR IGNORE INTO threshold_config(config_id,updated_by,updated_at) VALUES(?,?,?)',
+        ('default', 'system', stamp),
+    )
+
+
 def apply_migrations(conn):
     """Apply pending schema migrations atomically and return final schema version."""
     configure_connection(conn)
@@ -500,6 +526,19 @@ def apply_migrations(conn):
             )
             conn.execute('PRAGMA user_version = 7')
             current = 7
+        if current < 8:
+            _migrate_v8(conn)
+            conn.execute(
+                'INSERT OR IGNORE INTO schema_migrations(version,applied_at,description) VALUES(?,?,?)',
+                (8, utc_now(), 'v0.8: configurable anomaly, trend, and cleaning optimization thresholds'),
+            )
+            conn.execute('PRAGMA user_version = 8')
+            current = 8
+        # Idempotent query-acceleration index for robot/dock battery trend & history reads
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_events_origin_type_node_id '
+            'ON events(origin, message_type, node_id, id DESC)'
+        )
     return current
 
 

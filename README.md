@@ -6,18 +6,19 @@ Standalone modular backend repository for **SolarGuard AI** (final-year ECE proj
 - **Mobile client:** `https://github.com/Hari5681/SolarGuard-Mobile` (separate repo)
 - **Master hardware/research/integration repo:** `https://github.com/Hari5681/SolarGuard-AI`
 
-**Status: Modular Backend v0.4 candidate — `HOST-TESTED / SYNTHETIC`.** Not hardware-connected, not safety-certified, not LAN/WAN TLS-hardened. Physical motor and charging actuation remain **hard-disabled** (`403 HARDWARE_ACTUATION_DISABLED`).
+**Status: Modular Backend v0.8 candidate — `HOST-TESTED / SYNTHETIC`.** Not hardware-connected, not safety-certified, not LAN/WAN TLS-hardened. Physical motor and charging actuation remain **hard-disabled** (`403 HARDWARE_ACTUATION_DISABLED`).
 
 ## Architecture & Key Modules
-Pure Python 3.10+ standard library + SQLite (WAL, `PRAGMA user_version = 6` migrations):
+Pure Python 3.10+ standard library + SQLite (WAL, `PRAGMA user_version = 8` migrations):
 - `backend/database.py` — Schema migrations, indexes, online backup, dry-run-default retention.
 - `backend/security.py` — Salted `scrypt` password hashing, SHA-256 token digests, RBAC (`admin`, `operator`, `technician`, `viewer`), rate limiter, CSV formula neutralization, PNG/JPEG upload validation.
 - `backend/core.py` — Authoritative event store, origin-isolated alarms (`device` vs `simulated`), per-node credential binding, fault audit, maintenance tickets, notifications.
 - `backend/workflow.py` — Persistent simulation-only cleaning job state machine (`SIM-` run-scoped critical checks, expiry, ACK matching, safety interlocks, comparable recovery checks).
-- `backend/engines/` — `quality`, `energy` (paired/reset-safe), `anomaly` (`rules-v1.2` contiguous persistence + configurable hysteresis), `vision` (interface only; no trained RGB weights), `fusion` (`fusion-rules-v1.3` with 7 explainable recommendation labels), `predictive` (`stats-predictive-v1.0` OLS degradation + cleaning worthwhileness), `reporting` (safe CSV + PDF 1.4).
-- `ai/` — `quality`, `capture`, `datasets` (SHA-256 & session/scene leakage validation), `baseline_cv`, `mobilenet_pipeline` (optional CPU MobileNetV3-Small & 8-step pipeline readiness), `evaluation`, `inference`.
-- `backend/server.py` — Localhost-only API gateway (`/api/v1/*`, `/api/v1/health`, `/api/v1/meta`, `/api/v1/openapi.json`, `/api/v1/events/stream` SSE, `/api/v1/ai/pipeline-status`, `/api/v1/analytics/predictive`).
-- `protocol/openapi.json` — Machine-readable OpenAPI 3.1 contract (**50 paths**).
+- `backend/engines/` — `quality` (Phase 02 `SG-ROBOT` validation), `thresholds` (SQLite v8 validated config), `energy` (paired/reset-safe), `anomaly` (`rules-v1.3` contiguous persistence + hysteresis + thermal check), `vision`, `fusion` (`fusion-rules-v1.4` explainable recommendations + maintenance checklists), `predictive` (`stats-predictive-v1.2` OLS trends + cleaning comparisons + priority queue), `reporting` (safe CSV + PDF 1.4), `alerts`.
+- `ai/` — `quality`, `capture`, `datasets` (SHA-256 & session/scene leakage validation), `baseline_cv` (v1.2 extended 14-feature OpenCV + margin abstention), `mobilenet_pipeline` (CPU MobileNetV3-Small training + SHA-256 ONNX inference with entropy abstention), `evaluation` (`balanced_accuracy`, p50/p95 latency, matched-split comparison), `inference`.
+- `backend/server.py` — Localhost-only API gateway (`/api/v1/*`, `/api/v1/health`, `/api/v1/openapi.json`, `/api/v1/events/stream` SSE, `/api/v1/ai/diagnostics`, `/api/v1/analytics/predictive`, `/api/v1/analytics/thresholds`, `/api/v1/analytics/cleaning-comparison`).
+- `backend/gateway.py` — Minimal opt-in RFC1918 LAN device ingestion gateway (`POST /api/v1/ingest`, `GET /api/v1/health`).
+- `protocol/openapi.json` — Machine-readable OpenAPI 3.1 contract (**68 paths**, version `0.8.0`).
 - `simulator/` — Generic telemetry replay and 6 closed-loop fixture scenarios.
 - `docs/ADVANCED_BACKEND_SPEC.md` — Engine matrix (E01–E17), FastAPI evaluation, DB design, OWASP API Top 10 checklist, AI evaluation plan.
 

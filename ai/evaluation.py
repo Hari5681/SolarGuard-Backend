@@ -69,10 +69,17 @@ def evaluate_predictions(records, dataset_version='unknown', model_version='unkn
             f1_scores.append(f1)
 
     total = len(records)
+    correct = sum(matrix[c][c] for c in classes)
+    accuracy = correct / total
+    recalls = [per_class[c]['recall'] for c in classes if per_class[c]['support'] > 0]
+    balanced_accuracy = (sum(recalls) / len(recalls)) if recalls else 0.0
     coverage = (total - abstained) / total
     abstention_rate = abstained / total
     false_clean_rate = (false_clean_recs / clean_recs) if clean_recs > 0 else 0.0
     macro_f1 = (sum(f1_scores) / len(f1_scores)) if f1_scores else 0.0
+    lat_sorted = sorted(latencies)
+    lat_p50 = lat_sorted[len(lat_sorted) // 2] if lat_sorted else None
+    lat_p95 = lat_sorted[min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.95))] if lat_sorted else None
 
     return {
         'dataset_version': dataset_version,
@@ -80,11 +87,16 @@ def evaluate_predictions(records, dataset_version='unknown', model_version='unkn
         'split': split,
         'data_origin': data_origin,
         'sample_count': total,
+        'accuracy': round(accuracy, 4),
+        'balanced_accuracy': round(balanced_accuracy, 4),
         'macro_f1': round(macro_f1, 4),
         'coverage': round(coverage, 4),
         'abstention_rate': round(abstention_rate, 4),
         'false_cleaning_recommendation_rate': round(false_clean_rate, 4),
+        'calibrated_probabilities': False,
         'avg_latency_ms': round(sum(latencies) / len(latencies), 3) if latencies else None,
+        'latency_p50_ms': round(lat_p50, 3) if lat_p50 is not None else None,
+        'latency_p95_ms': round(lat_p95, 3) if lat_p95 is not None else None,
         'per_class': per_class,
         'confusion_matrix': matrix,
         'failure_cases': failures[:50],
@@ -93,4 +105,30 @@ def evaluate_predictions(records, dataset_version='unknown', model_version='unkn
             if data_origin == 'synthetic_fixture'
             else 'Evaluated on recorded real-image split.'
         ),
+    }
+
+
+def compare_evaluations(baseline_eval, candidate_eval):
+    """Compare two model evaluations strictly when dataset, split, and origin match."""
+    for key in ('dataset_version', 'split', 'data_origin'):
+        if baseline_eval.get(key) != candidate_eval.get(key):
+            raise ValueError(f'Cannot compare evaluations with mismatched {key}')
+    return {
+        'dataset_version': candidate_eval.get('dataset_version'),
+        'split': candidate_eval.get('split'),
+        'data_origin': candidate_eval.get('data_origin'),
+        'baseline_model': baseline_eval.get('model_version'),
+        'candidate_model': candidate_eval.get('model_version'),
+        'delta_macro_f1': round(float(candidate_eval.get('macro_f1', 0.0)) - float(baseline_eval.get('macro_f1', 0.0)), 4),
+        'delta_false_clean_rate': round(
+            float(candidate_eval.get('false_cleaning_recommendation_rate', 0.0))
+            - float(baseline_eval.get('false_cleaning_recommendation_rate', 0.0)),
+            4,
+        ),
+        'delta_abstention_rate': round(
+            float(candidate_eval.get('abstention_rate', 0.0))
+            - float(baseline_eval.get('abstention_rate', 0.0)),
+            4,
+        ),
+        'note': 'Comparison valid only for the exact matched split and provenance.',
     }

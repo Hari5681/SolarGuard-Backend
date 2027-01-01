@@ -11,7 +11,8 @@ from backend.database import SCHEMA_VERSION, apply_migrations, utc_now
 from backend.engines.anomaly import detect_common_cause, evaluate_panel_samples
 from backend.engines.energy import summarize_energy
 from backend.engines.fusion import fuse_evidence, record_decision
-from backend.engines.predictive import analyze_predictive
+from backend.engines.predictive import analyze_predictive, build_cleaning_comparisons
+from backend.engines.thresholds import load_thresholds, save_thresholds
 from backend.engines.quality import (
     NODES,
     PANELS,
@@ -605,9 +606,19 @@ class Store:
             raise InvalidEvent('Invalid origin')
         rows = self.recent('panel.telemetry', limit=10, origin=origin)
         panel_samples = [json.loads(r['payload']) for r in reversed(rows) if r['panel_id'] == panel_id]
-        diag = evaluate_panel_samples(panel_samples)
+        with self.lock:
+            thr = load_thresholds(self.connection)
+        diag = evaluate_panel_samples(
+            panel_samples,
+            low_perf_ratio=thr['low_perf_ratio'],
+            min_light=thr['min_light_threshold'],
+            persistence=thr['persistence_samples'],
+            recovery_ratio=thr['recovery_perf_ratio'],
+            critical_ratio=thr['critical_perf_ratio'],
+            temp_warning_c=thr['temp_warning_c'],
+        )
         latest_all = self._latest_panels_by_origin(origin)
-        common = detect_common_cause(latest_all)
+        common = detect_common_cause(latest_all, drop_ratio=thr['low_perf_ratio'])
         with self.lock, self.connection:
             if vision_event is not None and not evidence_id:
                 # Never trust arbitrary inline vision metadata as a confirmed inspection!
@@ -655,11 +666,26 @@ class Store:
         with self.lock:
             return summarize_energy(self.connection, origin=origin, bucket=bucket, limit=limit, sim_run_id=sim_run_id)
 
+    def get_thresholds(self):
+        with self.lock:
+            return load_thresholds(self.connection)
+
+    def update_thresholds(self, updates, actor='operator'):
+        with self.lock, self.connection:
+            saved = save_thresholds(self.connection, updates, actor=actor)
+        self.log_security('thresholds.update', 'allowed', actor=actor, resource='threshold_config')
+        return saved
+
+    def cleaning_comparisons(self, origin='device', sim_run_id=None, limit=30):
+        with self.lock:
+            return build_cleaning_comparisons(self.connection, origin=origin, sim_run_id=sim_run_id, limit=limit)
+
     def predictive_summary(self, origin='device', sim_run_id=None, limit=600):
         with self.lock:
+            thr = load_thresholds(self.connection)
             return analyze_predictive(
                 self.connection, origin=origin, sim_run_id=sim_run_id,
-                limit=limit, evidence_dir=self.evidence_dir,
+                limit=limit, evidence_dir=self.evidence_dir, thresholds=thr,
             )
 
     def models(self):

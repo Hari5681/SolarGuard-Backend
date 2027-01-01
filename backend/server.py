@@ -19,7 +19,7 @@ from ai.capture import capture_from_webcam, encode_frame_jpeg, get_roi_config, p
 from ai.dataset_store import add_labeled_sample, apply_grouped_split, dataset_summary
 from ai.datasets import validate_manifest
 from ai.evaluation import evaluate_predictions
-from ai.inference import predict_panel_image, recommend_candidates
+from ai.inference import benchmark_cv_runtime, predict_panel_image, recommend_candidates
 from ai.mobilenet_pipeline import evaluate_mobilenet_readiness, get_pipeline_status
 from ai.quality import DecoderUnavailableError
 from backend.core import InvalidEvent, Store
@@ -29,6 +29,7 @@ from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
 from backend.security import RateLimiter, has_permission, validate_image_upload
 from simulator.lab.benchmark import benchmark_to_csv, run_benchmark
+from simulator.lab.interactive import InteractiveLabSession
 from simulator.lab.runner import SimulationRunner
 from simulator.lab.scenarios import list_scenarios
 
@@ -61,6 +62,8 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
     cors_allow = set(allowed_origins or ())
     sim_locks = {}
     sim_locks_guard = threading.Lock()
+    live_lab = InteractiveLabSession()
+    live_lab_lock = threading.Lock()
 
     def _run_lock(run_id):
         with sim_locks_guard:
@@ -99,6 +102,10 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             }
             if extra_headers:
                 headers.update(extra_headers)
+            # Close socket on error responses so unread request bodies cannot desync HTTP/1.1 keep-alive.
+            if status >= 400:
+                self.close_connection = True
+                headers['Connection'] = 'close'
             req_origin = self.headers.get('Origin')
             if req_origin and req_origin in cors_allow:
                 headers['Access-Control-Allow-Origin'] = req_origin
@@ -381,6 +388,11 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, recommend_candidates())
 
+            if path == '/api/v1/ai/benchmark-cpu':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, benchmark_cv_runtime(iterations=10))
+
             if path == '/api/v1/ai/pipeline-status':
                 if not self.auth_user('read'):
                     return
@@ -394,6 +406,31 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 run_id = q.get('run_id', [None])[0]
                 return self.send(200, store.predictive_summary(origin=origin or 'device', sim_run_id=run_id))
+
+            if path == '/api/v1/analytics/thresholds':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, store.get_thresholds())
+
+            if path == '/api/v1/analytics/cleaning-comparison':
+                if not self.auth_user('read'):
+                    return
+                run_id = q.get('run_id', [None])[0]
+                return self.send(200, store.cleaning_comparisons(origin=origin or 'device', sim_run_id=run_id))
+
+            if path == '/api/v1/ai/diagnostics':
+                if not self.auth_user('read'):
+                    return
+                eff = origin or 'device'
+                return self.send(200, {
+                    'origin_filter': eff,
+                    'pipeline': get_pipeline_status(),
+                    'mobilenet_v3_small': evaluate_mobilenet_readiness(),
+                    'models': store.models(),
+                    'active_model': store.get_active_vision_model(),
+                    'recent_decisions': store.ai_decisions(limit=12),
+                    'thresholds': store.get_thresholds(),
+                })
 
             if path == '/api/v1/auth/me':
                 user = self.auth_user('read')
@@ -576,6 +613,24 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
                     return self.send(422, {'error': str(exc)})
 
+            # Interactive live Simulation Laboratory (streams via canonical v0.1 simulated envelope)
+            if path in ('/api/v1/simulation/interactive/step', '/api/v1/simulation/interactive/reset'):
+                user = self.auth_user('simulation:manage')
+                if not user:
+                    return
+                try:
+                    # Always drain any JSON request body (including on /reset) to keep HTTP/1.1 pooled connections clean.
+                    cl_hdr = self.headers.get('Content-Length')
+                    body = self.receive() if (path.endswith('/step') or (cl_hdr and int(cl_hdr) > 0)) else {}
+                    with live_lab_lock:
+                        if path.endswith('/reset'):
+                            res = live_lab.reset()
+                        else:
+                            res = live_lab.step_and_emit(store, body)
+                    return self.send(200, res)
+                except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
+                    return self.send(422, {'error': str(exc)})
+
             # Simulation lab management endpoints (completely separate from physical device controls)
             if path == '/api/v1/simulation/runs' or (path.startswith('/api/v1/simulation/runs/') and path.endswith('/control')):
                 user = self.auth_user('simulation:manage')
@@ -653,6 +708,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             perm_map = {
                 '/api/v1/maintenance': 'maintenance:create',
                 '/api/v1/fault/state': 'fault:state',
+                '/api/v1/analytics/thresholds': 'fault:state',
                 '/api/v1/notifications/ack': 'notification:ack',
                 '/api/v1/alerts/emit': 'notification:ack',
                 '/api/v1/alerts/ack': 'notification:ack',
@@ -692,6 +748,8 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if path == '/api/v1/fault/state':
                     store.change_fault(body.get('fault_id'), body.get('state'), actor=user['user_id'], reason=body.get('reason', ''))
                     return self.send(200, {'updated': True})
+                if path == '/api/v1/analytics/thresholds':
+                    return self.send(200, store.update_thresholds(body, actor=user['user_id']))
                 if path == '/api/v1/notifications/ack':
                     ok = store.ack_notification(body.get('id'), actor=user['user_id'])
                     return self.send(200, {'acknowledged': ok})
