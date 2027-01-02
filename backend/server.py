@@ -8,6 +8,7 @@ import base64
 import hmac
 import json
 import os
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,12 +23,21 @@ from ai.evaluation import evaluate_predictions
 from ai.inference import benchmark_cv_runtime, predict_panel_image, recommend_candidates
 from ai.mobilenet_pipeline import evaluate_mobilenet_readiness, get_pipeline_status
 from ai.quality import DecoderUnavailableError
+from backend.communication.mqtt_adapter import mqtt_adapter_status
 from backend.core import InvalidEvent, Store
 from backend.database import SCHEMA_VERSION
 from backend.engines.alerts import AlertManager, validate_esp32_warehouse_ack
+from backend.engines.lab_analytics import build_lab_summary
+from backend.engines.ml_candidates import probe_ml_candidates
 from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
+from backend.engines.solar_physics import (
+    compare_actual_vs_expected,
+    estimate_expected_power,
+    physics_model_metadata,
+)
 from backend.security import RateLimiter, has_permission, validate_image_upload
+from simulator.lab.auto_demo import AutoDemoController
 from simulator.lab.benchmark import benchmark_to_csv, run_benchmark
 from simulator.lab.interactive import InteractiveLabSession
 from simulator.lab.runner import SimulationRunner
@@ -53,9 +63,11 @@ def _load_env_node_tokens():
 
 
 def make_handler(store, operator_token, device_token, node_tokens=None, rate_limiter=None,
-                 login_limiter=None, evidence_dir=None, allowed_origins=None, alert_manager=None):
+                 login_limiter=None, evidence_dir=None, allowed_origins=None, alert_manager=None,
+                 auto_demo=None):
     node_tokens = node_tokens or {}
     alerts = alert_manager or AlertManager(auto_start_worker=True)
+    demo = auto_demo or AutoDemoController()
     limiter = rate_limiter or RateLimiter(max_requests=600, window_seconds=60)
     auth_limiter = login_limiter or RateLimiter(max_requests=10, window_seconds=60)
     ev_dir = Path(evidence_dir) if evidence_dir else None
@@ -245,6 +257,11 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, {'runs': store.list_sim_lab_runs()})
 
+            if path == '/api/v1/simulation/demo/status':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, demo.status())
+
             if path == '/api/v1/simulation/benchmarks':
                 if not self.auth_user('read'):
                     return
@@ -393,6 +410,21 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, benchmark_cv_runtime(iterations=10))
 
+            if path == '/api/v1/ai/ml-candidates':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, probe_ml_candidates())
+
+            if path == '/api/v1/physics/model':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, physics_model_metadata())
+
+            if path == '/api/v1/communication/mqtt-status':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, mqtt_adapter_status())
+
             if path == '/api/v1/ai/pipeline-status':
                 if not self.auth_user('read'):
                     return
@@ -417,6 +449,14 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 run_id = q.get('run_id', [None])[0]
                 return self.send(200, store.cleaning_comparisons(origin=origin or 'device', sim_run_id=run_id))
+
+            if path == '/api/v1/analytics/lab-summary':
+                if not self.auth_user('read'):
+                    return
+                run_id = q.get('run_id', [None])[0]
+                with store.lock:
+                    payload = build_lab_summary(store.connection, origin=origin or 'device', sim_run_id=run_id)
+                return self.send(200, payload)
 
             if path == '/api/v1/ai/diagnostics':
                 if not self.auth_user('read'):
@@ -613,6 +653,37 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
                     return self.send(422, {'error': str(exc)})
 
+            # One-click continuous demo simulation (strictly simulated origin, zero hardware actuation)
+            if path in ('/api/v1/simulation/demo/start', '/api/v1/simulation/demo/stop',
+                        '/api/v1/simulation/demo/pause', '/api/v1/simulation/demo/resume'):
+                user = self.auth_user('simulation:manage')
+                if not user:
+                    return
+                try:
+                    cl_hdr = self.headers.get('Content-Length')
+                    body = self.receive() if (cl_hdr and int(cl_hdr) > 0) else {}
+                    if path.endswith('/stop'):
+                        res = demo.stop()
+                        store.log_security('sim.demo.stop', 'allowed', actor=user['user_id'])
+                    elif path.endswith('/pause'):
+                        res = demo.pause()
+                    elif path.endswith('/resume'):
+                        res = demo.resume()
+                    else:
+                        res = demo.start(
+                            store,
+                            scenario=body.get('scenario', 'long_gradual_dust'),
+                            policy=body.get('policy', 'evidence_gated'),
+                            seed=int(body.get('seed', 42)),
+                            interval_seconds=float(body.get('interval_seconds', 2.0)),
+                            loop=bool(body.get('loop', True)),
+                            prime_steps=int(body.get('prime_steps', 3)),
+                        )
+                        store.log_security('sim.demo.start', 'allowed', actor=user['user_id'], resource=res.get('run_id'))
+                    return self.send(200, res)
+                except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
+                    return self.send(422, {'error': str(exc)})
+
             # Interactive live Simulation Laboratory (streams via canonical v0.1 simulated envelope)
             if path in ('/api/v1/simulation/interactive/step', '/api/v1/simulation/interactive/reset'):
                 user = self.auth_user('simulation:manage')
@@ -707,6 +778,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             # Permission-mapped operator endpoints
             perm_map = {
                 '/api/v1/maintenance': 'maintenance:create',
+                '/api/v1/physics/estimate': 'read',
                 '/api/v1/fault/state': 'fault:state',
                 '/api/v1/analytics/thresholds': 'fault:state',
                 '/api/v1/notifications/ack': 'notification:ack',
@@ -745,6 +817,25 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if path == '/api/v1/maintenance':
                     mid = store.report_issue(body.get('panel_id'), body.get('description'), body.get('fault_id'), actor=user['user_id'])
                     return self.send(201, {'id': mid})
+                if path == '/api/v1/physics/estimate':
+                    est = estimate_expected_power(
+                        body.get('panel_spec'),
+                        panel_id=body.get('panel_id', 'SG-P01'),
+                        irradiance_wm2=body.get('irradiance_wm2'),
+                        relative_light=body.get('relative_light'),
+                        ambient_temp_c=body.get('ambient_temp_c'),
+                        panel_temp_c=body.get('panel_temp_c'),
+                        soiling_loss=body.get('soiling_loss', 0.0),
+                        shading_loss=body.get('shading_loss', 0.0),
+                    )
+                    if 'actual_power_w' in body:
+                        est['comparison'] = compare_actual_vs_expected(
+                            body.get('actual_power_w'),
+                            est.get('expected_power_w'),
+                            quality=body.get('quality', 'valid'),
+                            interval_hours=body.get('interval_hours'),
+                        )
+                    return self.send(200, est)
                 if path == '/api/v1/fault/state':
                     store.change_fault(body.get('fault_id'), body.get('state'), actor=user['user_id'], reason=body.get('reason', ''))
                     return self.send(200, {'updated': True})
@@ -1045,9 +1136,11 @@ def create_server(host='127.0.0.1', port=8765, db_path=None, operator_token=None
     nt = node_tokens if node_tokens is not None else _load_env_node_tokens()
     cors_raw = os.getenv('SOLARGUARD_ALLOWED_ORIGINS', '').strip()
     allowed = [o.strip() for o in cors_raw.split(',') if o.strip()] if cors_raw else []
-    handler = make_handler(store, op_tok, dev_tok, node_tokens=nt, evidence_dir=ev, allowed_origins=allowed)
+    auto_demo = AutoDemoController()
+    handler = make_handler(store, op_tok, dev_tok, node_tokens=nt, evidence_dir=ev, allowed_origins=allowed, auto_demo=auto_demo)
     server = ThreadingHTTPServer((host, port), handler)
     server.store = store
+    server.auto_demo = auto_demo
     return server
 
 
@@ -1061,8 +1154,25 @@ def main():
         raise SystemExit('Set distinct SOLARGUARD_TOKEN and SOLARGUARD_DEVICE_TOKEN')
     port = int(os.getenv('SOLARGUARD_PORT', '8765'))
     server = create_server(host=host, port=port, operator_token=op_tok, device_token=dev_tok)
+
+    def _graceful_shutdown(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig_name in ('SIGINT', 'SIGTERM', 'SIGBREAK'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _graceful_shutdown)
+            except (OSError, ValueError):
+                pass
+
     print(f'Local SolarGuard dashboard: http://{host}:{port}', flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.auto_demo.stop()
+        server.server_close()
+        server.store.connection.close()
 
 
 if __name__ == '__main__':
