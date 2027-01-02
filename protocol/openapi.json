@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.8.1",
+    "version": "0.8.2",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -1220,6 +1220,69 @@
         "responses": {
           "200": {
             "description": "Warehouse ACK recorded"
+          }
+        }
+      }
+    },
+    "/api/v1/physics/model": {
+      "get": {
+        "summary": "Solar physics governing equations, default uncalibrated bench specs, and pvlib availability",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Physics model metadata"
+          }
+        }
+      }
+    },
+    "/api/v1/physics/estimate": {
+      "post": {
+        "summary": "Compute PVWatts-style expected DC power, cell temp, optical loss breakdown, and optional actual-vs-expected comparison",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Physics estimate (null outputs when required inputs are missing)"
+          },
+          "422": {
+            "description": "Invalid input parameter bounds"
+          }
+        }
+      }
+    },
+    "/api/v1/ai/ml-candidates": {
+      "get": {
+        "summary": "Probe optional AI/ML libraries (pvlib, scikit-learn, river, onnxruntime, paho-mqtt) without fabricating readiness",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Optional dependency availability and honest readiness status"
+          }
+        }
+      }
+    },
+    "/api/v1/communication/mqtt-status": {
+      "get": {
+        "summary": "Inspect optional MQTT telemetry adapter availability and topic contract",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "MQTT adapter status and topic binding rules"
           }
         }
       }

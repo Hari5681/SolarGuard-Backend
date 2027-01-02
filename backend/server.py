@@ -22,11 +22,18 @@ from ai.evaluation import evaluate_predictions
 from ai.inference import benchmark_cv_runtime, predict_panel_image, recommend_candidates
 from ai.mobilenet_pipeline import evaluate_mobilenet_readiness, get_pipeline_status
 from ai.quality import DecoderUnavailableError
+from backend.communication.mqtt_adapter import mqtt_adapter_status
 from backend.core import InvalidEvent, Store
 from backend.database import SCHEMA_VERSION
 from backend.engines.alerts import AlertManager, validate_esp32_warehouse_ack
+from backend.engines.ml_candidates import probe_ml_candidates
 from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
+from backend.engines.solar_physics import (
+    compare_actual_vs_expected,
+    estimate_expected_power,
+    physics_model_metadata,
+)
 from backend.security import RateLimiter, has_permission, validate_image_upload
 from simulator.lab.benchmark import benchmark_to_csv, run_benchmark
 from simulator.lab.interactive import InteractiveLabSession
@@ -393,6 +400,21 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return
                 return self.send(200, benchmark_cv_runtime(iterations=10))
 
+            if path == '/api/v1/ai/ml-candidates':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, probe_ml_candidates())
+
+            if path == '/api/v1/physics/model':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, physics_model_metadata())
+
+            if path == '/api/v1/communication/mqtt-status':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, mqtt_adapter_status())
+
             if path == '/api/v1/ai/pipeline-status':
                 if not self.auth_user('read'):
                     return
@@ -707,6 +729,7 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
             # Permission-mapped operator endpoints
             perm_map = {
                 '/api/v1/maintenance': 'maintenance:create',
+                '/api/v1/physics/estimate': 'read',
                 '/api/v1/fault/state': 'fault:state',
                 '/api/v1/analytics/thresholds': 'fault:state',
                 '/api/v1/notifications/ack': 'notification:ack',
@@ -745,6 +768,25 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if path == '/api/v1/maintenance':
                     mid = store.report_issue(body.get('panel_id'), body.get('description'), body.get('fault_id'), actor=user['user_id'])
                     return self.send(201, {'id': mid})
+                if path == '/api/v1/physics/estimate':
+                    est = estimate_expected_power(
+                        body.get('panel_spec'),
+                        panel_id=body.get('panel_id', 'SG-P01'),
+                        irradiance_wm2=body.get('irradiance_wm2'),
+                        relative_light=body.get('relative_light'),
+                        ambient_temp_c=body.get('ambient_temp_c'),
+                        panel_temp_c=body.get('panel_temp_c'),
+                        soiling_loss=body.get('soiling_loss', 0.0),
+                        shading_loss=body.get('shading_loss', 0.0),
+                    )
+                    if 'actual_power_w' in body:
+                        est['comparison'] = compare_actual_vs_expected(
+                            body.get('actual_power_w'),
+                            est.get('expected_power_w'),
+                            quality=body.get('quality', 'valid'),
+                            interval_hours=body.get('interval_hours'),
+                        )
+                    return self.send(200, est)
                 if path == '/api/v1/fault/state':
                     store.change_fault(body.get('fault_id'), body.get('state'), actor=user['user_id'], reason=body.get('reason', ''))
                     return self.send(200, {'updated': True})
