@@ -27,6 +27,7 @@ from backend.communication.mqtt_adapter import mqtt_adapter_status
 from backend.core import InvalidEvent, Store
 from backend.database import SCHEMA_VERSION
 from backend.engines.alerts import AlertManager, validate_esp32_warehouse_ack
+from backend.engines.lab_analytics import build_lab_summary
 from backend.engines.ml_candidates import probe_ml_candidates
 from backend.engines.quality import PANELS
 from backend.engines.reporting import build_csv, build_summary_pdf
@@ -449,6 +450,14 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 run_id = q.get('run_id', [None])[0]
                 return self.send(200, store.cleaning_comparisons(origin=origin or 'device', sim_run_id=run_id))
 
+            if path == '/api/v1/analytics/lab-summary':
+                if not self.auth_user('read'):
+                    return
+                run_id = q.get('run_id', [None])[0]
+                with store.lock:
+                    payload = build_lab_summary(store.connection, origin=origin or 'device', sim_run_id=run_id)
+                return self.send(200, payload)
+
             if path == '/api/v1/ai/diagnostics':
                 if not self.auth_user('read'):
                     return
@@ -645,7 +654,8 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     return self.send(422, {'error': str(exc)})
 
             # One-click continuous demo simulation (strictly simulated origin, zero hardware actuation)
-            if path in ('/api/v1/simulation/demo/start', '/api/v1/simulation/demo/stop'):
+            if path in ('/api/v1/simulation/demo/start', '/api/v1/simulation/demo/stop',
+                        '/api/v1/simulation/demo/pause', '/api/v1/simulation/demo/resume'):
                 user = self.auth_user('simulation:manage')
                 if not user:
                     return
@@ -655,6 +665,10 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     if path.endswith('/stop'):
                         res = demo.stop()
                         store.log_security('sim.demo.stop', 'allowed', actor=user['user_id'])
+                    elif path.endswith('/pause'):
+                        res = demo.pause()
+                    elif path.endswith('/resume'):
+                        res = demo.resume()
                     else:
                         res = demo.start(
                             store,

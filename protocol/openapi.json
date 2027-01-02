@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.8.3",
+    "version": "0.8.4",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -1328,6 +1328,51 @@
         "responses": {
           "200": {
             "description": "Auto-demo stopped"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/demo/pause": {
+      "post": {
+        "summary": "Pause continuous demo generator",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-demo paused"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/demo/resume": {
+      "post": {
+        "summary": "Resume paused continuous demo generator",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-demo resumed"
+          }
+        }
+      }
+    },
+    "/api/v1/analytics/lab-summary": {
+      "get": {
+        "summary": "Origin-isolated experiment & analytics summary (fault distribution, power loss/recovery series, robot energy, net benefit, response latencies, latest benchmark)",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Structured lab analytics summary"
           }
         }
       }
