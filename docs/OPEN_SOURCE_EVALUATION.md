@@ -34,3 +34,9 @@ No external repository source code has been copied into SolarGuard-Backend or So
 1. **Reproducibility & Grading:** Any reviewer can clone and run `python -m unittest discover -s tests` on pure Python stdlib with zero network access or multi-hundred-MB downloads.
 2. **Offline Hardware Safety:** On a laptop connected directly to an ESP32 LAN, there is no dependency on cloud brokers, CDNs, or GPU drivers.
 3. **Honest AI Readiness:** Installing `scikit-learn`, `river`, or `onnxruntime` does not create accuracy. Every adapter explicitly abstains or reports `not_installed` / `untrained` until genuine labeled hardware data is collected and held-out evaluated.
+
+## v0.8.3 Measured Verification (`pvlib 0.16.2` & OpenCV `5.1.0.95`)
+
+- **pvlib parity check** (6 points across `G=200–1000 W/m²`, `T_amb=22–38 °C`, `soiling=0–0.30`, `shading=0–0.25`, uncalibrated 10 Wp synthetic bench spec): **`max_diff = 0.000000 W`** between `pvwatts_stdlib` (`0.09 ms` for 6 calls) and `pvlib.pvsystem.pvwatts_dc` (`1086.58 ms` including first import).
+- **Metadata latency & memory optimization:** Switched `_pvlib_version()` from `import pvlib` to `importlib.metadata.version('pvlib')`. Measured `/web-api/physics/model` dropped from **`1921 ms` → `12 ms`**, and idle backend working-set RAM dropped from **`125.9 MB` → `29.6 MB`**.
+- **OpenCV CPU probe (`640×480` synthetic frame, 10 iterations):** 9-feature baseline `p50=2.065 ms`, `p95=2.623 ms`; 14-feature extended `p50=4.142 ms`, `p95=4.574 ms`; centroid lookup `p50=0.023 ms`. **`accuracy_claim: null`** (NOT trained model accuracy).

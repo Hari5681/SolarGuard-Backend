@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SolarGuard AI Backend API",
-    "version": "0.8.2",
+    "version": "0.8.3",
     "description": "Localhost-only modular backend REST API for SolarGuard AI (ESP32 panel controllers, robot, dock, simulator, and future web/mobile clients). Physical motor and charging actuation remain DISABLED (HTTP 403)."
   },
   "servers": [
@@ -1283,6 +1283,51 @@
         "responses": {
           "200": {
             "description": "MQTT adapter status and topic binding rules"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/demo/status": {
+      "get": {
+        "summary": "Status of continuous background simulated demo generator",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-demo status"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/demo/start": {
+      "post": {
+        "summary": "Start continuous seeded closed-loop simulation demo (telemetry, faults, camera fixtures, cleaning, docking, recovery)",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-demo running"
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/demo/stop": {
+      "post": {
+        "summary": "Stop continuous background simulation demo",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-demo stopped"
           }
         }
       }

@@ -8,6 +8,7 @@ import base64
 import hmac
 import json
 import os
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +36,7 @@ from backend.engines.solar_physics import (
     physics_model_metadata,
 )
 from backend.security import RateLimiter, has_permission, validate_image_upload
+from simulator.lab.auto_demo import AutoDemoController
 from simulator.lab.benchmark import benchmark_to_csv, run_benchmark
 from simulator.lab.interactive import InteractiveLabSession
 from simulator.lab.runner import SimulationRunner
@@ -60,9 +62,11 @@ def _load_env_node_tokens():
 
 
 def make_handler(store, operator_token, device_token, node_tokens=None, rate_limiter=None,
-                 login_limiter=None, evidence_dir=None, allowed_origins=None, alert_manager=None):
+                 login_limiter=None, evidence_dir=None, allowed_origins=None, alert_manager=None,
+                 auto_demo=None):
     node_tokens = node_tokens or {}
     alerts = alert_manager or AlertManager(auto_start_worker=True)
+    demo = auto_demo or AutoDemoController()
     limiter = rate_limiter or RateLimiter(max_requests=600, window_seconds=60)
     auth_limiter = login_limiter or RateLimiter(max_requests=10, window_seconds=60)
     ev_dir = Path(evidence_dir) if evidence_dir else None
@@ -251,6 +255,11 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                 if not self.auth_user('read'):
                     return
                 return self.send(200, {'runs': store.list_sim_lab_runs()})
+
+            if path == '/api/v1/simulation/demo/status':
+                if not self.auth_user('read'):
+                    return
+                return self.send(200, demo.status())
 
             if path == '/api/v1/simulation/benchmarks':
                 if not self.auth_user('read'):
@@ -632,6 +641,32 @@ def make_handler(store, operator_token, device_token, node_tokens=None, rate_lim
                     saved = store.save_benchmark(report)
                     store.log_security('sim.benchmark.create', 'allowed', actor=user['user_id'], resource=saved['bench_id'])
                     return self.send(201, saved)
+                except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
+                    return self.send(422, {'error': str(exc)})
+
+            # One-click continuous demo simulation (strictly simulated origin, zero hardware actuation)
+            if path in ('/api/v1/simulation/demo/start', '/api/v1/simulation/demo/stop'):
+                user = self.auth_user('simulation:manage')
+                if not user:
+                    return
+                try:
+                    cl_hdr = self.headers.get('Content-Length')
+                    body = self.receive() if (cl_hdr and int(cl_hdr) > 0) else {}
+                    if path.endswith('/stop'):
+                        res = demo.stop()
+                        store.log_security('sim.demo.stop', 'allowed', actor=user['user_id'])
+                    else:
+                        res = demo.start(
+                            store,
+                            scenario=body.get('scenario', 'long_gradual_dust'),
+                            policy=body.get('policy', 'evidence_gated'),
+                            seed=int(body.get('seed', 42)),
+                            interval_seconds=float(body.get('interval_seconds', 2.0)),
+                            loop=bool(body.get('loop', True)),
+                            prime_steps=int(body.get('prime_steps', 3)),
+                        )
+                        store.log_security('sim.demo.start', 'allowed', actor=user['user_id'], resource=res.get('run_id'))
+                    return self.send(200, res)
                 except (InvalidEvent, ValueError, KeyError, TypeError) as exc:
                     return self.send(422, {'error': str(exc)})
 
@@ -1087,9 +1122,11 @@ def create_server(host='127.0.0.1', port=8765, db_path=None, operator_token=None
     nt = node_tokens if node_tokens is not None else _load_env_node_tokens()
     cors_raw = os.getenv('SOLARGUARD_ALLOWED_ORIGINS', '').strip()
     allowed = [o.strip() for o in cors_raw.split(',') if o.strip()] if cors_raw else []
-    handler = make_handler(store, op_tok, dev_tok, node_tokens=nt, evidence_dir=ev, allowed_origins=allowed)
+    auto_demo = AutoDemoController()
+    handler = make_handler(store, op_tok, dev_tok, node_tokens=nt, evidence_dir=ev, allowed_origins=allowed, auto_demo=auto_demo)
     server = ThreadingHTTPServer((host, port), handler)
     server.store = store
+    server.auto_demo = auto_demo
     return server
 
 
@@ -1103,8 +1140,25 @@ def main():
         raise SystemExit('Set distinct SOLARGUARD_TOKEN and SOLARGUARD_DEVICE_TOKEN')
     port = int(os.getenv('SOLARGUARD_PORT', '8765'))
     server = create_server(host=host, port=port, operator_token=op_tok, device_token=dev_tok)
+
+    def _graceful_shutdown(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig_name in ('SIGINT', 'SIGTERM', 'SIGBREAK'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _graceful_shutdown)
+            except (OSError, ValueError):
+                pass
+
     print(f'Local SolarGuard dashboard: http://{host}:{port}', flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.auto_demo.stop()
+        server.server_close()
+        server.store.connection.close()
 
 
 if __name__ == '__main__':

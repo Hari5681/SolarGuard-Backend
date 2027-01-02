@@ -11,6 +11,7 @@ CRITICAL HONESTY & CALIBRATION POLICY:
 """
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import math
 
@@ -62,10 +63,9 @@ def _pvlib_version() -> str | None:
     if not pvlib_available():
         return None
     try:
-        import pvlib  # type: ignore
-        return str(getattr(pvlib, '__version__', 'installed'))
+        return importlib.metadata.version('pvlib')
     except Exception:
-        return None
+        return 'installed'
 
 
 def _finite(val) -> float | None:
